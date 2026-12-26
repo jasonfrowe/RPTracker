@@ -219,7 +219,7 @@ static void draw_ui_dashboard(void) {
     draw_string(0, 26, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
 
     // 2. Static Labels (Rows 1-4)
-    draw_string(2, 1, "RP6502 TRACKER v0.95 [ FILE: ", HUD_COL_WHITE, HUD_COL_BG);
+    draw_string(2, 1, "RP6502 TRACKER v0.96 [ FILE: ", HUD_COL_WHITE, HUD_COL_BG);
     char name[14];
     strncpy(name, base_name(active_filename), 13);
     name[13] = '\0';

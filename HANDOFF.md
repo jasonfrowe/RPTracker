@@ -1,7 +1,7 @@
 # Handoff: 2026-12-26
 
 ## State
-- v0.95, on the branch `tune-up`. SDK 0.46. Builds with the installed llvm-mos and with 23.5.0, the newest.
+- v0.96, from the branch `tune-up`. SDK 0.46. Builds with the installed llvm-mos and with 23.5.0, the newest.
 - `tests/run.py`: 65, all passing in the emulator.
 - README.md is the manual, CLAUDE.md how it's put together.
 
