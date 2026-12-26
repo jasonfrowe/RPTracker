@@ -1,260 +1,273 @@
 #include <rp6502.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <stdio.h>
 #include <fcntl.h>
-#include <unistd.h>
-#include "constants.h"
-#include "screen.h"
-#include "song.h"
-#include "player.h"
-#include "input.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include "usb_hid_keys.h"
+#include <unistd.h>
+#include "song.h"
+#include "constants.h"
+#include "files.h"
+#include "input.h"
+#include "instruments.h"
+#include "opl.h"
+#include "player.h"
+#include "screen.h"
+#include "sequencer.h"
+#include "undo.h"
 
-uint8_t cur_order_idx = 0; // Where we are in the playlist
-uint16_t song_length = 1;   // Total number of patterns in the song
-bool is_song_mode = false;   // Default to Pattern Mode
+uint8_t cur_order_idx = 0;
+uint16_t song_length = 1;
+bool is_song_mode = false;
 
-char dialog_buffer[64] = "NEWSONG.RPT";
 char active_filename[64] = "UNTITLED.RPT";
-uint8_t dialog_pos = 0; // Current cursor position in the string
-bool is_saving = false;
+char dialog_buffer[13];        // 8.3
+static uint8_t dialog_pos = 0;
+enum Dialog dialog;
+static enum { THEN_NOTHING, THEN_LOAD, THEN_QUIT } then; // Once it's saved, or needn't be
 bool is_dialog_active = false;
 
-void write_order_xram(uint8_t index, uint8_t pattern_id) {
-    // 1. Point the RIA to the Order List + the specific slot
-    RIA.addr0 = ORDER_LIST_XRAM + index;
-    RIA.step0 = 1;
-    
-    // 2. Write the Pattern ID into that slot
-    RIA.rw0 = pattern_id;
-}
+// Small enough that the music goes on between one and the next
+#define DISK_CHUNK 256
 
 uint8_t read_order_xram(uint8_t index) {
-    // 1. Point the RIA to the Order List + the specific slot
-    RIA.addr0 = ORDER_LIST_XRAM + index;
-    RIA.step0 = 1;
-    
-    // 2. Read the Pattern ID from that slot and return it
-    return RIA.rw0;
+    return xram0_peek8(ORDER_LIST_XRAM + index) & (MAX_PATTERNS - 1);
 }
 
-void update_order_display() {
-    const uint8_t start_x = 21; // Sequence start column
-    const uint8_t start_y = 3;  // Sequence start row (using rows 3, 4, 5, 6)
-    
-    // Total 64 slots (4 rows of 16)
-    for (uint8_t i = 0; i < 64; i++) {
-        // --- THE MATH FIX ---
-        // row = i / 16 (0, 1, 2, 3)
-        // col = i % 16 (0, 1, 2 ... 15)
-        uint8_t row = i / 16; 
-        uint8_t col = i % 16;
-        
-        uint8_t x = start_x + (col * 3); // 3 chars per slot (e.g. "00 ")
-        uint8_t y = start_y + row;
-        uint16_t vga_ptr = text_message_addr + (y * 80 + x) * 3;
+void write_order_xram(uint8_t index, uint8_t pattern_id) {
+    xram0_poke8(ORDER_LIST_XRAM + index, pattern_id);
+}
 
-        if (i >= song_length) {
-            // Unused slots show as grey dots
-            draw_string(x, y, ".. ", HUD_COL_DARKGREY, HUD_COL_BG);
-        } else {
-            uint8_t p_id = read_order_xram(i);
-            
-            // Current editing slot gets Yellow highlight
-            uint8_t fg = (i == cur_order_idx) ? HUD_COL_YELLOW : HUD_COL_WHITE;
-            uint8_t bg;
-            if (i == cur_order_idx) {
-                bg = edit_mode ? HUD_COL_EDIT_CELL : HUD_COL_PLAY_CELL;
-            } else {
-                bg = HUD_COL_BG;
-            }
-            
-            // 1. Draw the Pattern ID (2-digit hex)
-            draw_hex_byte_coloured(vga_ptr, p_id, fg, bg);
-            
-            // 2. Draw the trailing space (Clear background for non-active slots)
-            draw_string(x + 2, y, " ", HUD_COL_WHITE, HUD_COL_BG);
-        }
+static bool save_xram(int fd, uint16_t addr, uint16_t count) {
+    while (count) {
+        int n = write_xram(addr, count < DISK_CHUNK ? count : DISK_CHUNK, fd);
+        if (n <= 0) return false;
+        addr += (uint16_t)n;
+        count -= (uint16_t)n;
+        seq_poll();
     }
+    return true;
 }
 
-static void read_xram_loop(uint16_t xram_addr, uint16_t count, int fd) {
-    uint16_t total = 0;
-    while (total < count) {
-        int n = read_xram(xram_addr + total, count - total, fd);
-        if (n <= 0) break;
-        total += (uint16_t)n;
+static bool save_ram(int fd, const void* from, uint16_t count) {
+    const uint8_t* p = from;
+    while (count) {
+        int n = write(fd, p, count < DISK_CHUNK ? count : DISK_CHUNK);
+        if (n <= 0) return false;
+        p += n;
+        count -= (uint16_t)n;
+        seq_poll();
     }
+    return true;
 }
 
-static void write_xram_loop(uint16_t xram_addr, uint16_t count, int fd) {
-    uint16_t total = 0;
-    while (total < count) {
-        int n = write_xram(xram_addr + total, count - total, fd);
-        if (n <= 0) break;
-        total += (uint16_t)n;
+static bool load_xram(int fd, uint16_t addr, uint16_t count) {
+    while (count) {
+        int n = read_xram(addr, count < 0x4000 ? count : 0x4000, fd);
+        if (n <= 0) return false;
+        addr += (uint16_t)n;
+        count -= (uint16_t)n;
     }
+    return true;
 }
 
-void save_song(const char* filename) {
-    int fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC);
-    if (fd < 0) return;
+static bool load_ram(int fd, void* to, uint16_t count) {
+    uint8_t* p = to;
+    while (count) {
+        int n = read(fd, p, count < DISK_CHUNK ? count : DISK_CHUNK);
+        if (n <= 0) return false;
+        p += n;
+        count -= (uint16_t)n;
+    }
+    return true;
+}
 
-    uint16_t save_bpm = seq.bpm;
+const char* base_name(const char* path) {
+    const char* name = path;
+    for (; *path; path++) if (*path == '/' || *path == ':') name = path + 1;
+    return name;
+}
 
-    write(fd, "RPT4", 4); // RPT4 Version Identifier (with custom patch overrides)
-    write(fd, &current_octave, 1);
-    write(fd, &current_volume, 1);
-    write(fd, &song_length, 2);
-    write(fd, &save_bpm, 2);
+static void set_filename(const char* filename) {
+    strncpy(active_filename, filename, sizeof(active_filename) - 1);
+}
 
-    // Save custom patch bank (256 x 11 bytes = 2816 bytes)
-    write(fd, user_bank, sizeof(user_bank));
+// "RPT4", then this, the instruments, the patterns, and the order list
+typedef struct {
+    char magic[4];
+    uint8_t octave;
+    uint8_t volume;
+    uint16_t length;
+    uint16_t bpm;       // From RPT3
+} Header;
+_Static_assert(sizeof(Header) == 10, "as in the files");
 
-    // Save all 32 patterns ($B400 bytes)
-    write_xram_loop(0x0000, 0xB400, fd); 
+bool save_song(const char* filename) {
+    uint16_t mark = undo_mark();
+    Header h = {{'R', 'P', 'T', '4'}, current_octave, current_volume, song_length, seq.bpm};
+    // To another file first: the old one is whole until the new one is, whatever happens to the power.
+    // The dialog can't type a $, so it's nobody's song
+    char temp[sizeof(active_filename) + 4];
+    strcpy(temp, filename);
+    char* dot = strrchr(temp, '.');
+    if (!dot || strpbrk(dot, "/:")) dot = temp + strlen(temp);
+    strcpy(dot, ".$$$");
 
-    // Save the 256-step Sequence Order (at $B400)
-    write_xram_loop(0xB400, 0x0100, fd);
-
-    close(fd);
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC);
+    bool ok = fd >= 0
+        && save_ram(fd, &h, sizeof(h))
+        && save_ram(fd, user_bank, sizeof(user_bank))
+        && save_xram(fd, 0x0000, ORDER_LIST_XRAM + MAX_ORDERS);
+    if (fd >= 0 && close(fd) < 0) ok = false;
+    if (ok) {
+        unlink(filename); // As rename() won't replace it. If that goes wrong now, the new one is still there
+        ok = rename(temp, filename) == 0;
+    } else if (fd >= 0) {
+        unlink(temp);
+    }
+    if (ok) {
+        set_filename(filename);
+        undo_saved(mark);
+    }
+    draw_status_message(ok ? "SAVED" : "SAVE FAILED");
+    return ok;
 }
 
 void load_song(const char* filename) {
     int fd = open(filename, O_RDONLY);
-    if (fd < 0 && strncmp(filename, "0:", 2) != 0) {
-        char drive_path[64];
-        snprintf(drive_path, sizeof(drive_path), "0:%s", filename);
-        fd = open(drive_path, O_RDONLY);
-    }
     if (fd < 0) {
-        printf("Error: File not found: %s\n", filename);
+        draw_status_message("NOT FOUND");
         return;
     }
 
-    char head[4];
-    if (read(fd, head, 4) != 4 || head[0] != 'R') {
-        printf("Error: Invalid file format\n");
-        close(fd);
-        return;
-    }
-
-    uint16_t loaded_bpm = 150;
-
-    // 1. Read Metadata into 6502 RAM based on version
-    if (head[3] == '4') {
-        // RPT4 format: Octave (1B), Volume (1B), Song Length (2B), BPM (2B), Custom Bank (2816B)
-        read(fd, &current_octave, 1);
-        read(fd, &current_volume, 1);
-        read(fd, &song_length, 2);
-        read(fd, &loaded_bpm, 2);
-        read(fd, user_bank, sizeof(user_bank));
-    } else if (head[3] == '3') {
-        // RPT3 format: Octave (1B), Volume (1B), Song Length (2B), BPM (2B)
-        read(fd, &current_octave, 1);
-        read(fd, &current_volume, 1);
-        read(fd, &song_length, 2);
-        read(fd, &loaded_bpm, 2);
-        memcpy(user_bank, gm_bank, sizeof(user_bank));
+    Header h;
+    uint8_t version = 0;
+    uint16_t before = 8; // Bytes before the patterns
+    bool ok = load_ram(fd, &h, 8) && memcmp(h.magic, "RPT", 3) == 0;
+    if (ok) version = h.magic[3];
+    // RPT1 is for tools/convert_rpt12.py
+    ok = ok && version >= '2' && version <= '4' && h.length >= 1 && h.length <= MAX_ORDERS_USER;
+    if (ok && version >= '3') {
+        ok = load_ram(fd, &h.bpm, 2);
+        before = 10;
     } else {
-        // RPT2 / RPT1 format: Octave (1B), Volume (1B), Song Length (2B), default BPM = 150
-        read(fd, &current_octave, 1);
-        read(fd, &current_volume, 1);
-        read(fd, &song_length, 2);
-        loaded_bpm = 150;
-        memcpy(user_bank, gm_bank, sizeof(user_bank));
+        h.bpm = 150;
     }
 
-    // 2. Load bulk data directly into XRAM
-    read_xram_loop(0x0000, 0xB400, fd); // Patterns
-    read_xram_loop(0xB400, 0x0100, fd); // Sequence List
+    // Some RPT2 files have only the first 32767 bytes of patterns: the order list is what ends the file
+    long size = lseek(fd, 0, SEEK_END);
+    lseek(fd, before, SEEK_SET);
+    if (version == '4') before += sizeof(user_bank);
+    size -= before + MAX_ORDERS;
+    if (!ok || size <= 0 || size > ORDER_LIST_XRAM) {
+        close(fd);
+        draw_status_message("NOT A SONG");
+        return;
+    }
 
-    close(fd); // Close file immediately after reading
+    seq_stop();
+    undo_forget();
+    if (version == '4') ok = load_ram(fd, user_bank, sizeof(user_bank));
+    else memcpy(user_bank, gm_bank, sizeof(user_bank));
+    OPL_ForgetPatches();
+    xram0_set(0x0000, 0, ORDER_LIST_XRAM + MAX_ORDERS);
+    ok = ok && load_xram(fd, 0x0000, (uint16_t)size) && load_xram(fd, ORDER_LIST_XRAM, MAX_ORDERS);
+    close(fd);
 
-    // 3. UPDATE LOGICAL STATE BEFORE UI REFRESH
-    cur_order_idx = 0;
-    cur_pattern = read_order_xram(0); 
-    cur_row = 0;
-    set_bpm((uint8_t)loaded_bpm);
-    select_instrument(current_instrument);
-
-    // 4. SYNC GLOBALS
-    strncpy(active_filename, filename, 63);
-    active_filename[63] = '\0';
-
-    // 5. SINGLE UI REFRESH (Clears dialog and draws new data in one burst)
-    refresh_all_ui(); 
-    
-    printf("Loaded: %s (BPM: %d)\n", active_filename, loaded_bpm);
+    current_octave = h.octave > 8 ? 8 : h.octave;
+    current_volume = h.volume > 63 ? 63 : h.volume;
+    song_length = h.length;
+    set_bpm(h.bpm > 240 ? 240 : (uint8_t)h.bpm);
+    cur_pattern = read_order_xram(0);
+    set_filename(filename);
+    refresh_all_ui();
+    draw_status_message(ok ? "LOADED" : "READ ERROR");
+    seq_resync();
 }
 
-void handle_filename_input() {
-    // 1. Draw the Dialog Box (Centered in the Operator area)
-    const uint8_t box_x = 20, box_y = 10;
-    draw_string(box_x, box_y,     "+----------------------------------+", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(box_x, box_y + 1, "| ENTER FILENAME (8.3 FORMAT):     |", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(box_x, box_y + 2, "|                                  |", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(box_x, box_y + 3, "| [ENTER] CONFIRM    [ESC] CANCEL  |", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(box_x, box_y + 4, "+----------------------------------+", HUD_COL_WHITE, HUD_COL_BLUE);
-    
-    // Draw the current string inside the box
-    draw_string(box_x + 2, box_y + 2, "                    ", HUD_COL_WHITE, HUD_COL_BG); // Clear line
-    draw_string(box_x + 2, box_y + 2, dialog_buffer, HUD_COL_YELLOW, HUD_COL_BG);
+void open_dialog(enum Dialog which) {
+    dialog = which;
+    is_dialog_active = true;
+    dialog_buffer[0] = '\0';
+    // To save it again takes only Enter
+    if (which == DIALOG_SAVE && strcmp(active_filename, "UNTITLED.RPT") != 0 && strlen(active_filename) < sizeof(dialog_buffer))
+        strcpy(dialog_buffer, active_filename);
+    dialog_pos = strlen(dialog_buffer);
+    if (which == DIALOG_LOAD) files_open();
+    update_dialog();
+}
 
-    // 2. Handle Keyboard Edges
-    // We scan all keys to see if a new character was pressed
-    for (uint16_t k = 0; k < 256; k++) {
-        if (key_pressed(k)) {
-            // Check for Characters
-            char c = scancode_to_ascii(k);
-            if (c != 0 && dialog_pos < 12) { // 12 chars max for 8.3 + safety
-                dialog_buffer[dialog_pos++] = c;
-                dialog_buffer[dialog_pos] = '\0';
-            }
-            
-            // Check for Backspace
-            if (k == KEY_BACKSPACE && dialog_pos > 0) {
-                dialog_buffer[--dialog_pos] = '\0';
-            }
+static void close_dialog(void) {
+    is_dialog_active = false;
+    refresh_all_ui();
+}
 
-            // Check for Cancel
-            if (k == KEY_ESC) {
-                is_dialog_active = false;
-                refresh_all_ui(); // Clear the box and restore the dashboard
-                //draw_ui_dashboard(); // Refresh to hide box
-                return;
-            }
+static void go_on(void) {
+    uint8_t next = then;
+    then = THEN_NOTHING;
+    if (next == THEN_LOAD) open_dialog(DIALOG_LOAD);
+    if (next == THEN_QUIT) {
+        player_panic();
+        exit(0);
+    }
+}
 
-            // Check for Confirm
-            if (k == KEY_ENTER) {
-                if (is_saving) save_song(dialog_buffer);
-                else load_song(dialog_buffer);
-                
-                is_dialog_active = false;
-                refresh_all_ui(); // Clear the box and restore the dashboard
-                //draw_ui_dashboard();
-                return;
-            }
+static void ask(uint8_t next) {
+    then = next;
+    if (undo_is_saved()) go_on();
+    else open_dialog(DIALOG_UNSAVED);
+}
+
+void ask_load(void) {
+    ask(THEN_LOAD);
+}
+
+void ask_quit(void) {
+    ask(THEN_QUIT);
+}
+
+void dialog_keys(void) {
+    if (key_pressed(KEY_ESC)) {
+        close_dialog();
+        then = THEN_NOTHING;
+        if (dialog == DIALOG_LOAD) files_cancel();
+        return;
+    }
+
+    if (dialog == DIALOG_UNSAVED) {
+        if (key_pressed(KEY_S)) {
+            open_dialog(DIALOG_SAVE);
+        } else if (key_pressed(KEY_D)) {
+            close_dialog();
+            go_on();
         }
+        return;
+    }
+
+    if (dialog == DIALOG_LOAD) {
+        const char* name = files_keys();
+        if (name) {
+            close_dialog();
+            load_song(name);
+        }
+        return;
+    }
+
+    if (key_pressed(KEY_ENTER) && dialog_pos) {
+        close_dialog();
+        if (save_song(dialog_buffer)) go_on();
+        else then = THEN_NOTHING;
+        return;
+    }
+
+    if (key_repeat(KEY_BACKSPACE) && dialog_pos > 0) {
+        dialog_buffer[--dialog_pos] = '\0';
+        update_dialog();
+    }
+
+    char c = typed_character();
+    if (c && dialog_pos < sizeof(dialog_buffer) - 1) {
+        dialog_buffer[dialog_pos++] = c;
+        dialog_buffer[dialog_pos] = '\0';
+        update_dialog();
     }
 }
-
-char scancode_to_ascii(uint8_t code) {
-    // Letters A-Z (HID 0x04 - 0x1D)
-    if (code >= 0x04 && code <= 0x1D) {
-        return 'A' + (code - 0x04);
-    }
-    // Numbers 1-9 (HID 0x1E - 0x26)
-    if (code >= 0x1E && code <= 0x26) {
-        return '1' + (code - 0x1E);
-    }
-    // Number 0 (HID 0x27)
-    if (code == 0x27) return '0';
-    // Dot/Period (HID 0x37)
-    if (code == 0x37) return '.';
-    
-    return 0; // Not a character we care about
-}
-

@@ -14,28 +14,6 @@
             }
         },
         {
-            "name": "cc65/Debug",
-            "displayName": "cc65/Debug",
-            "description": "Build with cc65. Debug information, needed for source-level debugging.",
-            "inherits": "base",
-            "binaryDir": "${sourceDir}/build/cc65/debug",
-            "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug",
-                "CC65_TARGET_SYSTEM": "rp6502"
-            }
-        },
-        {
-            "name": "cc65/Release",
-            "displayName": "cc65/Release",
-            "description": "The same, optimized, for the ROM you ship.",
-            "inherits": "base",
-            "binaryDir": "${sourceDir}/build/cc65/release",
-            "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release",
-                "CC65_TARGET_SYSTEM": "rp6502"
-            }
-        },
-        {
             "name": "llvm-mos/Debug",
             "displayName": "llvm-mos/Debug",
             "description": "Build with llvm-mos. Debug information, needed for source-level debugging.",
@@ -60,28 +38,20 @@
     ],
     "buildPresets": [
         {
-            "name": "cc65/Debug",
-            "displayName": "cc65/Debug",
-            "configurePreset": "cc65/Debug",
-            "targets": ["all"]
-        },
-        {
-            "name": "cc65/Release",
-            "displayName": "cc65/Release",
-            "configurePreset": "cc65/Release",
-            "targets": ["all"]
-        },
-        {
             "name": "llvm-mos/Debug",
             "displayName": "llvm-mos/Debug",
             "configurePreset": "llvm-mos/Debug",
-            "targets": ["all"]
+            "targets": [
+                "all"
+            ]
         },
         {
             "name": "llvm-mos/Release",
             "displayName": "llvm-mos/Release",
             "configurePreset": "llvm-mos/Release",
-            "targets": ["all"]
+            "targets": [
+                "all"
+            ]
         }
     ]
 }
