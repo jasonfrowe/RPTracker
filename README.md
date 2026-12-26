@@ -61,7 +61,7 @@ These keys adjust the settings used when recording **new** notes.
 *   **Ctrl + X**: **Cut** the selection.
 *   **Ctrl + V**: **Paste** at the cursor, over what's there. The cursor moves on past it, so that pressing it again repeats the block. Whole channels go to the top row, and whole rows to channel 0. What doesn't fit is left out.
 *   **Ctrl + SHIFT + V**: **Mix.** Pastes only into cells with no note or effect.
-*   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v4) file. The music plays on.
+*   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v4) file. The music plays on. The song is written to a `.$$$` file first, which then takes the old one's place, so losing the power can't cost you both. If there's ever only a `.$$$` left, it's the whole new song: rename it to `.RPT`.
 *   **Ctrl + O**: **Load Song.** Lists the `.RPT` files and folders on the USB drive. Arrows, Page Up / Down, Home and End move; typing jumps to a name; ENTER loads a song or opens a folder; Backspace goes up a folder; ESC cancels. Up to 160 are listed. Songs are saved in the folder that was last loaded from. (v2 to v4; `tools/convert_rpt12.py` converts v1).
 *   **Ctrl + Q**: **Quit.**
 *   Quitting or loading with **unsaved changes** asks first: S saves and then goes on, D discards them, ESC goes back.

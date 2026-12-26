@@ -701,6 +701,31 @@ def unsaved_discard(t):
     assert out == ["00", "00", "01", "00", "00"] and (t.dir / "TEST.RPT").read_bytes() == before, out
 
 
+def save_cut_off(t):
+    """Whenever the power goes, a whole song is there: the old one or the new"""
+    old = Song().put(5, note=C4).bytes()
+    seen = set()
+    for wait in range(24):
+        u = Tracker(t.dir, str(wait))
+        u.song(old)("run 200", "press space", "run 20", "release space", "run 20", "press x", "run 20", "release x", "run 20")
+        u("press lctrl", "run 20", "press s", "run 20", "release s lctrl", "run 60", "press enter", f"run {wait}")
+        u.args = ["--phi2", "1000", *u.args]        # Slower, for more frames to a save
+        u.run()
+        left = {f.name: f.read_bytes() for f in u.dir.iterdir() if f.name in ("TEST.RPT", "TEST.$$$")}
+        song = left.get("TEST.RPT", left.get("TEST.$$$"))
+        assert song and len(song) == len(old), (wait, {k: len(v) for k, v in left.items()})
+        seen.add((len(left.get("TEST.$$$", b"")), song == old))
+    assert any(0 < n < len(old) for n, _ in seen) and (0, False) in seen, f"it was never cut off in the middle: {seen}"
+
+
+def save_fails(t):
+    """The old song stays, and the change still counts as unsaved"""
+    old = Song().put(5, note=C4).bytes()
+    (t.dir / "TEST.$$$").mkdir(exist_ok=True)       # So it can't be made
+    out = t.song(old).tap("space").tap("x").tap("lctrl", "s", then=10).tap("enter", then=60).tap("lctrl", "o", then=20).get("dialog").run().split()
+    assert out == ["02"] and (t.dir / "TEST.RPT").read_bytes() == old, out
+
+
 def files_many(t):
     """More than there's room for"""
     for i in range(200):
@@ -715,7 +740,7 @@ TESTS |= {f"echo_{b}": echo(b) for b in (125, 150)}
 TESTS |= {f"vibrato_{n}": vibrato(i) for i, n in enumerate(("sine", "triangle", "square"))}
 TESTS |= {f.__name__: f for f in (busy, strum, cut, cut_arp, echo_again, retrigger, portamento, slide, slide_tempo, vibrato_off, tremolo, fine,
                                   generator, stop, layers, save_load, not_a_song, export, vgm, keyboard, transpose, follow, undo, undo_noop,
-                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time, unsaved, unsaved_same_step, unsaved_save, unsaved_discard,
+                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time, unsaved, unsaved_same_step, unsaved_save, unsaved_discard, save_cut_off, save_fails,
                                   files_many)}
 TESTS |= {"demo": demo("DEMO", 12, [2, 3, 2, 5, 4, 5, 6, 7, 6, 7, 8, 9]), "chopper": demo("CHOPPER", 8, list(range(8)))}
 

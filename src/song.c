@@ -107,12 +107,26 @@ bool save_song(const char* filename) {
     bool settings = settings_changed;
     settings_changed = false;
     Header h = {{'R', 'P', 'T', '4'}, current_octave, current_volume, song_length, seq.bpm};
-    int fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC);
+    // To another file first: the old one is whole until the new one is, whatever happens to the power.
+    // The dialog can't type a $, so it's nobody's song
+    char temp[sizeof(active_filename) + 4];
+    strcpy(temp, filename);
+    char* dot = strrchr(temp, '.');
+    if (!dot || strpbrk(dot, "/:")) dot = temp + strlen(temp);
+    strcpy(dot, ".$$$");
+
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC);
     bool ok = fd >= 0
         && save_ram(fd, &h, sizeof(h))
         && save_ram(fd, user_bank, sizeof(user_bank))
         && save_xram(fd, 0x0000, ORDER_LIST_XRAM + MAX_ORDERS);
     if (fd >= 0 && close(fd) < 0) ok = false;
+    if (ok) {
+        unlink(filename); // As rename() won't replace it. If that goes wrong now, the new one is still there
+        ok = rename(temp, filename) == 0;
+    } else if (fd >= 0) {
+        unlink(temp);
+    }
     if (ok) {
         set_filename(filename);
         undo_saved(mark);
