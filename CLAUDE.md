@@ -34,11 +34,12 @@ HANDOFF.md has the current state: keep it up to date. README.md is the manual, a
 - Notes always play from `user_bank`, the song's own copy. After changing it call `OPL_ForgetPatches()`, or a channel keeps the old one.
 - A key or MIDI note that's held owns its channel (`player_is_live`): rows leave it alone.
 - **Every edit goes through `undo.c`**: `undo_begin()`, then `edit_cell()`, `edit_order()` or `edit_length()`, never `write_cell()`. A long one sets `edit_busy` and polls.
+  What undo doesn't cover sets `settings_changed`, for the warning about unsaved changes.
 - Pitches are a note and 1/32 semitones. Volumes are 0-63.
 
 ## Memory
 - XRAM: patterns at 0 (32 × 1440), order list $B400, file names $B500, text $C000, export buffer $F850, OPL2 $FE00 (must start a page), keyboard $FFA0.
-- About 5 KB of RAM is free: the undo log has 7 KB, the clipboard 1.4 KB. `-Oz`, but `-O2` for what plays and draws. CMake's own `-O3` is 46 KB too big.
+- About 4 KB of RAM is free: the undo log has 7 KB, the clipboard 1.4 KB. `-Oz`, but `-O2` for what plays and draws. CMake's own `-O3` is 46 KB too big.
 
 ## Files
 - RPT4: `Header` in `song.c`, 256 patches × 11, patterns, order list (256). RPT3 has no patches, RPT2 no BPM. **`DEMO` and `CHOPPER` are RPT2s with only 32767

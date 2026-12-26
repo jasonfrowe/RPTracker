@@ -277,8 +277,8 @@ static void toggle_song_mode(void) {
 }
 
 static void ctrl_keys(void) {
-    if (key_pressed(KEY_S)) open_dialog(true);
-    if (key_pressed(KEY_O)) open_dialog(false);
+    if (key_pressed(KEY_S)) open_dialog(DIALOG_SAVE);
+    if (key_pressed(KEY_O)) ask_load();
     if (key_pressed(KEY_C)) block_copy();
     if (key_pressed(KEY_X) && selecting) {
         block_copy();
@@ -498,6 +498,7 @@ void midi_process_program_change(uint8_t chan, uint8_t program) {
 
 // A register of the current instrument, and of the channels that are playing it
 static void edit_patch(uint8_t* field, uint8_t reg, const uint8_t* offsets, uint8_t val) {
+    if (*field != val) settings_changed = true;
     *field = val;
     OPL_ForgetPatches();
     for (uint8_t ch = 0; ch < 9; ch++) {

@@ -23,6 +23,11 @@ bool undo(void);
 bool redo(void);
 void undo_forget(void);      // Another song
 
+// Whether the song is as it was saved, also when it's come back to that by undoing
+uint16_t undo_mark(void);    // Before saving, as it can be recorded into meanwhile
+void undo_saved(uint16_t mark);
+bool undo_is_saved(void);
+
 // Set around many edits that let the music play between them: the sequencer erases nothing meanwhile
 extern bool edit_busy;
 

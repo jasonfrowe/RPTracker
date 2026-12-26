@@ -648,6 +648,59 @@ def files_on_time(t):
     on_time([g - got[0] for g in got], range(0, 600, 6), 36)
 
 
+ASKS = 2        # DIALOG_UNSAVED, in src/song.h
+
+
+def unsaved(t):
+    """It asks when there's something to lose, and only then"""
+    t.song(Song())
+    def asks(key="o"):
+        t.tap("lctrl", key, then=20).get("is_dialog_active").get("dialog").tap("0x29")
+    asks()                                              # 0: as it was loaded
+    t.tap("space").tap("x")
+    asks()                                              # 1: a note
+    asks("q")                                           # 2
+    t.tap("lctrl", "z")
+    asks()                                              # 3: undone
+    t.tap("lctrl", "y").tap("lctrl", "s").tap("enter", then=60)
+    asks()                                              # 4: saved
+    t.tap("lctrl", "z")
+    asks()                                              # 5: not as in the file
+    t.tap("lctrl", "y")
+    asks()                                              # 6: it is again
+    t.tap("lctrl", "z").tap("c")                        # Another note, as far along as the saved one
+    asks()                                              # 7
+    t.tap("lctrl", "s").tap("enter", then=60).tap("f7")
+    asks()                                              # 8: the BPM
+    out = t.tap("lctrl", "s").tap("enter", then=60).tap("lctrl", "o", then=20).get("dialog").run().split()
+    got = [int(b) == ASKS for b in out[1:18:2]] + [int(out[18]) == ASKS]
+    assert got == [False, True, True, False, False, True, False, True, True, False] and set(out[0:18:2]) == {"01"}, out
+
+
+def unsaved_same_step(t):
+    """A held key's step doesn't go on past a save"""
+    t.song(Song().put(0, note=C4)).tap("space").tap("equal").tap("lctrl", "s").tap("enter", then=60).tap("equal")
+    out = t.tap("lctrl", "o", then=20).get("dialog").tap("0x29").tap("lctrl", "z").get("xram:0").run().split()
+    assert out == ["02", "3D"], out
+
+
+def unsaved_save(t):
+    """S saves, and then goes on to the list, or quits"""
+    t.song(Song()).tap("space").tap("x").tap("lctrl", "o", then=20).shot("asks").tap("s").tap("enter", then=80)
+    out = t.get("is_dialog_active").get("dialog").tap("0x29").tap("c").tap("lctrl", "q", then=20).tap("s").tap("enter", then=120).run().split()
+    data = (t.dir / "TEST.RPT").read_bytes()[10 + 2816:]
+    assert out == ["01", "01"] and data[0] == 62 and data[45] == 64, (out, data[0], data[45])
+
+
+def unsaved_discard(t):
+    """D goes on without saving; Esc in the save dialog goes nowhere"""
+    before = Song().bytes()
+    t.song(Song()).tap("space").tap("x").tap("lctrl", "q", then=20).tap("s").tap("0x29", then=10).get("is_dialog_active")
+    t.tap("lctrl", "s").tap("0x29").get("is_dialog_active").tap("lctrl", "o", then=20).tap("d", then=20).get("dialog").get("files_typed")
+    out = t.tap("enter", then=60).get("xram:0").run().split()
+    assert out == ["00", "00", "01", "00", "00"] and (t.dir / "TEST.RPT").read_bytes() == before, out
+
+
 def files_many(t):
     """More than there's room for"""
     for i in range(200):
@@ -662,7 +715,7 @@ TESTS |= {f"echo_{b}": echo(b) for b in (125, 150)}
 TESTS |= {f"vibrato_{n}": vibrato(i) for i, n in enumerate(("sine", "triangle", "square"))}
 TESTS |= {f.__name__: f for f in (busy, strum, cut, cut_arp, echo_again, retrigger, portamento, slide, slide_tempo, vibrato_off, tremolo, fine,
                                   generator, stop, layers, save_load, not_a_song, export, vgm, keyboard, transpose, follow, undo, undo_noop,
-                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time,
+                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time, unsaved, unsaved_same_step, unsaved_save, unsaved_discard,
                                   files_many)}
 TESTS |= {"demo": demo("DEMO", 12, [2, 3, 2, 5, 4, 5, 6, 7, 6, 7, 8, 9]), "chopper": demo("CHOPPER", 8, list(range(8)))}
 

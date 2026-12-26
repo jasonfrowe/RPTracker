@@ -30,10 +30,7 @@ static void frame(void)
             if (selecting) block_clear();
             else player_panic();
         }
-        if (is_ctrl_down() && key_pressed(KEY_Q)) {
-            player_panic();
-            exit(0);
-        }
+        if (is_ctrl_down() && key_pressed(KEY_Q)) ask_quit();
         player_keys();
     }
     seq_poll();

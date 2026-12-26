@@ -22,6 +22,9 @@ static uint16_t first, now, last; // They only go up: undo has first to now, red
 
 bool edit_busy = false;
 
+static uint16_t saved;       // Where the log was then
+static bool can_be_saved = true; // And whether undo or redo can get there
+
 static EditKind last_kind;
 static uint16_t last_place;
 static bool new_step, carries_on;
@@ -34,6 +37,21 @@ static Entry* entry(uint16_t i) {
 void undo_forget(void) {
     first = now = last = 0;
     last_kind = EDIT_ONCE;
+    undo_saved(0);
+}
+
+uint16_t undo_mark(void) {
+    last_kind = EDIT_ONCE; // What follows is a step of its own
+    return now;
+}
+
+void undo_saved(uint16_t mark) {
+    saved = mark;
+    can_be_saved = true;
+}
+
+bool undo_is_saved(void) {
+    return can_be_saved && saved == now;
 }
 
 void undo_begin(EditKind kind, uint16_t place) {
@@ -63,6 +81,8 @@ static void record(uint16_t at, const PatternCell* old) {
         // The oldest step goes
         do first++; while (first != now && !(entry(first)->at & STEP));
     }
+    // It was among what could be redone, or it's too long ago
+    if ((uint16_t)(saved - first) > (uint16_t)(now - first)) can_be_saved = false;
     Entry* e = entry(now++);
     last = now;
     e->at = at;

@@ -63,6 +63,8 @@ These keys adjust the settings used when recording **new** notes.
 *   **Ctrl + SHIFT + V**: **Mix.** Pastes only into cells with no note or effect.
 *   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v4) file. The music plays on.
 *   **Ctrl + O**: **Load Song.** Lists the `.RPT` files and folders on the USB drive. Arrows, Page Up / Down, Home and End move; typing jumps to a name; ENTER loads a song or opens a folder; Backspace goes up a folder; ESC cancels. Up to 160 are listed. Songs are saved in the folder that was last loaded from. (v2 to v4; `tools/convert_rpt12.py` converts v1).
+*   **Ctrl + Q**: **Quit.**
+*   Quitting or loading with **unsaved changes** asks first: S saves and then goes on, D discards them, ESC goes back.
 *   **Ctrl + E**: **Export** the whole song beside it as a looping `.VGM` (YM3812), which VGM players and games can play. Up to 10 minutes.
 
 ### 7. VGM Files on a PC or Mac

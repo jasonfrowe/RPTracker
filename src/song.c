@@ -1,6 +1,7 @@
 #include <rp6502.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "song.h"
@@ -21,7 +22,9 @@ bool is_song_mode = false;
 char active_filename[64] = "UNTITLED.RPT";
 char dialog_buffer[13];        // 8.3
 static uint8_t dialog_pos = 0;
-bool is_saving = false;
+enum Dialog dialog;
+bool settings_changed = false;
+static enum { THEN_NOTHING, THEN_LOAD, THEN_QUIT } then; // Once it's saved, or needn't be
 bool is_dialog_active = false;
 
 // Small enough that the music goes on between one and the next
@@ -99,7 +102,10 @@ typedef struct {
 } Header;
 _Static_assert(sizeof(Header) == 10, "as in the files");
 
-void save_song(const char* filename) {
+bool save_song(const char* filename) {
+    uint16_t mark = undo_mark();
+    bool settings = settings_changed;
+    settings_changed = false;
     Header h = {{'R', 'P', 'T', '4'}, current_octave, current_volume, song_length, seq.bpm};
     int fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC);
     bool ok = fd >= 0
@@ -107,8 +113,14 @@ void save_song(const char* filename) {
         && save_ram(fd, user_bank, sizeof(user_bank))
         && save_xram(fd, 0x0000, ORDER_LIST_XRAM + MAX_ORDERS);
     if (fd >= 0 && close(fd) < 0) ok = false;
-    if (ok) set_filename(filename);
+    if (ok) {
+        set_filename(filename);
+        undo_saved(mark);
+    } else {
+        settings_changed |= settings;
+    }
     draw_status_message(ok ? "SAVED" : "SAVE FAILED");
+    return ok;
 }
 
 void load_song(const char* filename) {
@@ -156,6 +168,7 @@ void load_song(const char* filename) {
     current_volume = h.volume > 63 ? 63 : h.volume;
     song_length = h.length;
     set_bpm(h.bpm > 240 ? 240 : (uint8_t)h.bpm);
+    settings_changed = false;
     cur_pattern = read_order_xram(0);
     set_filename(filename);
     refresh_all_ui();
@@ -163,40 +176,78 @@ void load_song(const char* filename) {
     seq_resync();
 }
 
-void open_dialog(bool saving) {
-    is_saving = saving;
+void open_dialog(enum Dialog which) {
+    dialog = which;
     is_dialog_active = true;
     dialog_buffer[0] = '\0';
     // To save it again takes only Enter
-    if (saving && strcmp(active_filename, "UNTITLED.RPT") != 0 && strlen(active_filename) < sizeof(dialog_buffer))
+    if (which == DIALOG_SAVE && strcmp(active_filename, "UNTITLED.RPT") != 0 && strlen(active_filename) < sizeof(dialog_buffer))
         strcpy(dialog_buffer, active_filename);
     dialog_pos = strlen(dialog_buffer);
-    if (!saving) files_open();
+    if (which == DIALOG_LOAD) files_open();
     update_dialog();
+}
+
+static void close_dialog(void) {
+    is_dialog_active = false;
+    refresh_all_ui();
+}
+
+static void go_on(void) {
+    uint8_t next = then;
+    then = THEN_NOTHING;
+    if (next == THEN_LOAD) open_dialog(DIALOG_LOAD);
+    if (next == THEN_QUIT) {
+        player_panic();
+        exit(0);
+    }
+}
+
+static void ask(uint8_t next) {
+    then = next;
+    if (undo_is_saved() && !settings_changed) go_on();
+    else open_dialog(DIALOG_UNSAVED);
+}
+
+void ask_load(void) {
+    ask(THEN_LOAD);
+}
+
+void ask_quit(void) {
+    ask(THEN_QUIT);
 }
 
 void dialog_keys(void) {
     if (key_pressed(KEY_ESC)) {
-        is_dialog_active = false;
-        if (!is_saving) files_cancel();
-        refresh_all_ui();
+        close_dialog();
+        then = THEN_NOTHING;
+        if (dialog == DIALOG_LOAD) files_cancel();
         return;
     }
 
-    if (!is_saving) {
+    if (dialog == DIALOG_UNSAVED) {
+        if (key_pressed(KEY_S)) {
+            open_dialog(DIALOG_SAVE);
+        } else if (key_pressed(KEY_D)) {
+            close_dialog();
+            go_on();
+        }
+        return;
+    }
+
+    if (dialog == DIALOG_LOAD) {
         const char* name = files_keys();
         if (name) {
-            is_dialog_active = false;
-            refresh_all_ui();
+            close_dialog();
             load_song(name);
         }
         return;
     }
 
     if (key_pressed(KEY_ENTER) && dialog_pos) {
-        is_dialog_active = false;
-        refresh_all_ui();
-        save_song(dialog_buffer);
+        close_dialog();
+        if (save_song(dialog_buffer)) go_on();
+        else then = THEN_NOTHING;
         return;
     }
 

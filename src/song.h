@@ -14,17 +14,20 @@ extern bool is_song_mode;
 extern char active_filename[64];
 
 extern bool is_dialog_active;
-extern bool is_saving;
+extern enum Dialog { DIALOG_SAVE, DIALOG_LOAD, DIALOG_UNSAVED } dialog;
+extern bool settings_changed;  // The BPM or an instrument, which undo doesn't have
 extern char dialog_buffer[13];
 
 uint8_t read_order_xram(uint8_t index);
 void write_order_xram(uint8_t index, uint8_t pattern_id);
 
-void open_dialog(bool saving);
+void open_dialog(enum Dialog which);
+void ask_load(void);           // These two ask first if there's something to lose
+void ask_quit(void);
 void dialog_keys(void);        // Every frame, while it's there
 
 const char* base_name(const char* path);
 void load_song(const char* filename);
-void save_song(const char* filename);
+bool save_song(const char* filename);
 
 #endif // SONG_H

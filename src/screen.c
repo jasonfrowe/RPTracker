@@ -388,6 +388,15 @@ static void draw_save_dialog(void) {
     draw_string(DIALOG_X, DIALOG_Y + 4, edge, HUD_COL_WHITE, HUD_COL_BLUE);
 }
 
+static void draw_unsaved_dialog(void) {
+    static const char edge[] = "+----------------------------------+";
+    draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 1, "THE SONG HAS UNSAVED CHANGES", HUD_COL_YELLOW, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 2, "", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 3, "[S] SAVE [D] DISCARD [ESC] BACK", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(DIALOG_X, DIALOG_Y + 4, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+}
+
 static void draw_load_dialog(void) {
     static const char edge[] = "+----------------------------------+";
     draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
@@ -418,8 +427,9 @@ static void draw_load_dialog(void) {
 }
 
 static void draw_dialog(void) {
-    if (is_saving) draw_save_dialog();
-    else draw_load_dialog();
+    if (dialog == DIALOG_SAVE) draw_save_dialog();
+    else if (dialog == DIALOG_LOAD) draw_load_dialog();
+    else draw_unsaved_dialog();
 }
 
 static uint8_t meter_shown[9]; // Blocks, and one
