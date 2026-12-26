@@ -19,6 +19,12 @@ jobs:
           curl -sSfL https://github.com/llvm-mos/llvm-mos-sdk/releases/download/v23.5.0/llvm-mos-linux.tar.xz | tar -xJ -C "$HOME/llvm-mos" --strip-components=1
           echo "$HOME/llvm-mos/bin" >> "$GITHUB_PATH"
 
+      # The emulator is linked with them, also when it runs without a window
+      - name: Install the emulator's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgles2 libx11-6 libxi6 libxcursor1 libpulse0
+
       - name: Build
         run: |
           cmake --preset llvm-mos/Release
