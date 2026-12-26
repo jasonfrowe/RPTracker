@@ -5,6 +5,7 @@
 #include "constants.h"
 #include "files.h"
 #include "instruments.h"
+#include "patch.h"
 #include "player.h"
 #include "sequencer.h"
 #include "song.h"
@@ -126,7 +127,15 @@ static void draw_row(uint8_t row) {
         put(b, HUD_COL_WHITE, bg);
         put(c, HUD_COL_WHITE, bg);
 
-        if (!cell->note && !cell->effect) {
+        if (effect_typing && row == cur_row && ch == cur_channel) {
+            // The digit that's next stands out
+            uint16_t effect = cell->effect;
+            for (uint8_t i = 0; i < 4; i++, effect <<= 4) {
+                char d = hex_chars[effect >> 12];
+                if (i == effect_digit) put(d, HUD_COL_BG, HUD_COL_WHITE);
+                else put(d, HUD_COL_YELLOW, bg);
+            }
+        } else if (!cell->note && !cell->effect) {
             put('.', HUD_COL_DPURPLE, bg);
             put('.', HUD_COL_DPURPLE, bg);
             put('.', HUD_COL_SAGEGREEN, bg);
@@ -161,6 +170,13 @@ static void draw_cpu_speed(void) {
     s[0] += tenths / 10;
     s[2] += tenths % 10;
     draw_string(55, 1, s, HUD_COL_WHITE, HUD_COL_BG);
+}
+
+#define PATCH_Y 12
+
+static uint8_t patch_column(uint8_t x) {
+    static const uint8_t columns[4] = {2, 14, 28, 40};
+    return columns[x];
 }
 
 static void draw_ui_dashboard(void) {
@@ -224,23 +240,10 @@ static void draw_ui_dashboard(void) {
     // BPM Display (below INS:)
     draw_string(2, 9, "BPM:      TKS: 06", HUD_COL_CYAN, HUD_COL_BG);
 
-    // 3. Operator Headers
-    draw_string(2, 11, "[ MODULATOR / OP1 ]", HUD_COL_YELLOW, HUD_COL_BG);
-
-    draw_string(4, 13, "MULT/VIB:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(4, 14, "KSL/LEV:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(4, 15, "ATT/DEC:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(4, 16, "SUS/REL", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(4, 17, "WAVE:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(4, 18, "FEEDBACK:", HUD_COL_CYAN, HUD_COL_BG);
-
-    draw_string(28, 11, "[ CARRIER / OP2 ]", HUD_COL_YELLOW, HUD_COL_BG);
-
-    draw_string(30, 13, "MULT/VIB:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(30, 14, "KSL/LEV:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(30, 15, "ATT/DEC:", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(30, 16, "SUS/REL", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(30, 17, "WAVE:", HUD_COL_CYAN, HUD_COL_BG);
+    // 3. Operators
+    for (uint8_t y = 0; y < PATCH_ROWS; y++)
+        for (uint8_t x = 0; x < (y == PATCH_ROWS - 1 ? 2 : 4); x++)
+            draw_string(patch_column(x), PATCH_Y + y, patch_label(x, y), HUD_COL_CYAN, HUD_COL_BG);
 
     draw_string(55, 8, "[ CHANNEL METERS ]", HUD_COL_YELLOW, HUD_COL_BG);
 
@@ -248,6 +251,7 @@ static void draw_ui_dashboard(void) {
 
     // Row 20: Title
     draw_string(1, 20, "[ COMMAND CHEATSHEET ]", HUD_COL_YELLOW, HUD_COL_BG);
+    draw_string(41, 20, "Type Effect: \\        Edit Inst  : Tab", HUD_COL_CYAN, HUD_COL_BG);
 
     // Row 21: Navigation & Performance    
     //                0         1         2         3         4         5         6         7         8
@@ -263,11 +267,13 @@ static void draw_ui_dashboard(void) {
     draw_string(2, 25, "Record  : Space   Song Mode : F8       Quit       : Ctrl+Q   Select     : ^A  ", HUD_COL_CYAN, HUD_COL_BG);
 
     // Highlight the KEYS in White
-    for (uint8_t r = 21; r <= 25; r++) {
-        // Col 1 Keys (starts at 12)
-        set_text_color(12, r, 5, HUD_COL_WHITE); 
-        // Col 2 Keys (starts at 32)
-        set_text_color(32, r, 8, HUD_COL_WHITE);
+    for (uint8_t r = 20; r <= 25; r++) {
+        if (r > 20) {
+            // Col 1 Keys (starts at 12)
+            set_text_color(12, r, 5, HUD_COL_WHITE);
+            // Col 2 Keys (starts at 32)
+            set_text_color(32, r, 8, HUD_COL_WHITE);
+        }
         // Col 3 Keys (starts at 53)
         set_text_color(54, r, 8, HUD_COL_WHITE);
         set_text_color(76, r, 3, HUD_COL_WHITE);
@@ -316,28 +322,16 @@ static void draw_status(void) {
 }
 
 static void draw_operators(void) {
-    const OPL_Patch* p = &active_patch;
-    // --- Row 8-12: Operator 1 (Modulator) ---
-    draw_hex_byte(text_addr(15, 13), p->m_ave);
-    draw_hex_byte(text_addr(15, 14), p->m_ksl);
-    draw_hex_byte(text_addr(15, 15), p->m_atdec);
-    draw_hex_byte(text_addr(15, 16), p->m_susrel);
-    draw_hex_byte(text_addr(15, 17), p->m_wave);
-    
-    // --- Row 8-12: Operator 2 (Carrier) ---
-    draw_hex_byte(text_addr(42, 13), p->c_ave);
-    draw_hex_byte(text_addr(42, 14), p->c_ksl);
-    draw_hex_byte(text_addr(42, 15), p->c_atdec);
-    draw_hex_byte(text_addr(42, 16), p->c_susrel);
-    draw_hex_byte(text_addr(42, 17), p->c_wave);
+    uint8_t title = patch_editing ? HUD_COL_GREEN : HUD_COL_YELLOW;
+    draw_string(2, 11, "[ MODULATOR / OP1 ]", title, HUD_COL_BG);
+    draw_string(28, 11, "[ CARRIER / OP2 ]", title, HUD_COL_BG);
 
-    // --- Row 13: Global FM Parameters ---
-    draw_hex_byte(text_addr(15, 18), p->feedback);
-    
-    // Connection type display (Bit 0 of Feedback register)
-    bool additive = (p->feedback & 0x01);
-    draw_string(18, 18, additive ? "(ADD)" : "(FM) ", 
-                HUD_COL_DPURPLE, HUD_COL_BG);
+    for (uint8_t y = 0; y < PATCH_ROWS; y++) {
+        for (uint8_t x = 0; x < (y == PATCH_ROWS - 1 ? 2 : 4); x++) {
+            bool here = patch_editing && x == patch_x && y == patch_y;
+            draw_string(patch_column(x) + 8, PATCH_Y + y, patch_value(x, y), HUD_COL_WHITE, here ? HUD_COL_PLAY_CELL : HUD_COL_BG);
+        }
+    }
 }
 
 // 64 slots, in 4 rows of 16
@@ -508,7 +502,7 @@ static void sync(void) {
     static bool following, selected;
     static Block shown;
 
-    bool follow = seq.is_playing && is_follow_mode && !selecting;
+    bool follow = seq.is_playing && is_follow_mode && !selecting && !effect_typing;
     if (follow) {
         cur_row = seq.row;
         if (is_song_mode && (seq.order != seq_order || !following)) {

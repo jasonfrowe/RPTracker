@@ -102,6 +102,12 @@ void OPL_SetVolume(uint8_t channel, uint8_t volume) {
     OPL_Write(0x40 + opl_car_offsets[channel], shadow_ksl_c[channel] | (63 - volume));
 }
 
+void OPL_SetKeyLevel(uint8_t channel, uint8_t c_ksl) {
+    uint8_t reg = 0x40 + opl_car_offsets[channel];
+    shadow_ksl_c[channel] = c_ksl & 0xC0;
+    OPL_Write(reg, shadow_ksl_c[channel] | (shadow[reg] & 0x3F));
+}
+
 void OPL_SetPatch(uint8_t channel, const OPL_Patch* p, uint8_t volume) {
     uint8_t m = opl_mod_offsets[channel];
     uint8_t c = opl_car_offsets[channel];

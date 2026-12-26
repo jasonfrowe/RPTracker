@@ -2,18 +2,22 @@
 #include "undo.h"
 #include "block.h"
 #include "constants.h"
+#include "patch.h"
+#include "player.h"
 #include "sequencer.h"
 #include "song.h"
 
 // Each entry is a cell and what it held. Undoing swaps the two, and then it's what redoing needs
 typedef struct {
-    uint16_t at;     // Cells, from the first pattern's; then the order list's slots; then the length
+    uint16_t at;     // Cells, from the first pattern's; then the order list's slots; the length; the BPM; the instruments' bytes
     PatternCell cell;
 } Entry;
 
 #define PATTERN_CELLS 288U
 #define AT_ORDER  (MAX_PATTERNS * PATTERN_CELLS)
 #define AT_LENGTH (AT_ORDER + MAX_ORDERS)
+#define AT_BPM    (AT_LENGTH + 1)
+#define AT_PATCH  (AT_BPM + 1)
 #define STEP      0x8000 // The first of a step
 
 #define SIZE 1024U // A power of 2. More than three whole patterns
@@ -121,10 +125,37 @@ void edit_length(uint8_t length) {
     set_length(length);
 }
 
+void edit_bpm(uint8_t bpm) {
+    PatternCell old = {seq.bpm, 0, 0, 0};
+    if (bpm == old.note || bpm < 60 || bpm > 240) return;
+    undo_begin(EDIT_BPM, 0);
+    record(AT_BPM, &old);
+    set_bpm(bpm);
+    update_dashboard();
+}
+
+void edit_patch(uint8_t inst, uint8_t byte, uint8_t val) {
+    PatternCell old = {((const uint8_t*)&user_bank[inst])[byte], 0, 0, 0};
+    if (val == old.note) return;
+    record(AT_PATCH + inst * (uint16_t)sizeof(OPL_Patch) + byte, &old);
+    patch_set(inst, byte, val);
+}
+
+static uint16_t top;
+
 static void swap(Entry* e) {
     uint16_t at = e->at & ~STEP;
     PatternCell was = {0, 0, 0, 0};
-    if (at >= AT_ORDER) {
+    if (at >= AT_PATCH) {
+        at -= AT_PATCH;
+        current_instrument = at / sizeof(OPL_Patch);
+        uint8_t byte = at % sizeof(OPL_Patch);
+        was.note = ((const uint8_t*)&active_patch)[byte];
+        patch_set(current_instrument, byte, e->cell.note);
+    } else if (at == AT_BPM) {
+        was.note = seq.bpm;
+        set_bpm(e->cell.note);
+    } else if (at >= AT_ORDER) {
         if (at == AT_LENGTH) {
             was.note = (uint8_t)song_length;
             set_length(e->cell.note);
@@ -138,12 +169,15 @@ static void swap(Entry* e) {
         uint16_t addr = at * sizeof(PatternCell);
         xram0_read(&was, addr, sizeof(was));
         xram0_write(addr, &e->cell, sizeof(was));
-        // To where it was
-        cur_pattern = at / PATTERN_CELLS;
-        at %= PATTERN_CELLS;
-        cur_row = at / 9;
-        cur_channel = at % 9;
-        render_row(cur_row);
+        uint16_t cell = at % PATTERN_CELLS;
+        render_row(cell / 9);
+        // The cursor goes to the top of what's changed
+        if (at < top) {
+            top = at;
+            cur_pattern = at / PATTERN_CELLS;
+            cur_row = cell / 9;
+            cur_channel = cell % 9;
+        }
     }
     e->cell = was;
     seq_poll();
@@ -159,6 +193,7 @@ bool undo(void) {
     if (now == first) return false;
     block_clear();
     edit_busy = true;
+    top = UINT16_MAX;
     Entry* e;
     do {
         e = entry(--now);
@@ -172,6 +207,7 @@ bool redo(void) {
     if (now == last) return false;
     block_clear();
     edit_busy = true;
+    top = UINT16_MAX;
     do swap(entry(now++)); while (now != last && !(entry(now)->at & STEP));
     done();
     return true;

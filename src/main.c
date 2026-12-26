@@ -1,6 +1,5 @@
 #include <rp6502.h>
-#include <stdlib.h>
-#include "block.h"
+#include <stddef.h>
 #include "constants.h"
 #include "input.h"
 #include "midi.h"
@@ -10,10 +9,13 @@
 #include "sequencer.h"
 #include "song.h"
 
-// Opt-in to CRT command line arguments (ARGV) storage allocation
+// Where the command line's arguments go: into what's free under the stack. Nothing else may use that,
+// so no malloc(), which takes 4 KB whether they're there or not
+#define STACK_SIZE 1024
 void *__argv_mem(size_t size)
 {
-    return malloc(size);
+    extern char __heap_start[], __stack[];
+    return size + STACK_SIZE <= (size_t)(__stack - __heap_start) ? __heap_start : NULL;
 }
 
 static void frame(void)
@@ -26,9 +28,8 @@ static void frame(void)
         dialog_keys();
     } else {
         if (key_pressed(KEY_ESC)) {
-            // Letting go of a selection shouldn't stop the music
-            if (selecting) block_clear();
-            else player_panic();
+            // Leaving something shouldn't stop the music
+            if (!player_escape()) player_panic();
         }
         if (is_ctrl_down() && key_pressed(KEY_Q)) ask_quit();
         player_keys();

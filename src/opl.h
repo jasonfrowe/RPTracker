@@ -11,6 +11,7 @@ void OPL_Init(void);
 void OPL_Write(uint8_t reg, uint8_t data);
 void OPL_SetPatch(uint8_t channel, const OPL_Patch* patch, uint8_t volume);
 void OPL_SetVolume(uint8_t channel, uint8_t volume);
+void OPL_SetKeyLevel(uint8_t channel, uint8_t c_ksl); // Of the carrier, whose volume stays
 void OPL_NoteOn(uint8_t channel, uint8_t midi_note, int16_t fine);
 void OPL_NoteOff(uint8_t channel);
 void OPL_SetPitch(uint8_t channel, uint8_t midi_note, int16_t fine); // Leaves the key as it is

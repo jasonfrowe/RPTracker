@@ -1,12 +1,13 @@
 #include <rp6502.h>
 #include "block.h"
+#include "constants.h"
 #include "player.h"
 #include "sequencer.h"
 
 bool selecting = false;
 static uint8_t from_row, from_ch;
 
-static PatternCell clip[288];
+static PatternCell line[9]; // A row of what's copied
 static uint8_t clip_rows = 0, clip_chans;
 
 Block block_selected(void) {
@@ -56,11 +57,14 @@ void block_copy(void) {
     if (!selecting) b = (Block){0, 31, 0, 8};
     clip_rows = b.row1 - b.row0 + 1;
     clip_chans = b.ch1 - b.ch0 + 1;
-    PatternCell* to = clip;
+    uint8_t size = clip_chans * sizeof(PatternCell);
+    uint16_t to = CLIP_XRAM;
+    _Static_assert(CLIP_XRAM + PATTERN_SIZE <= OPL_ADDR, "the clipboard");
     for (uint8_t row = b.row0; row <= b.row1; row++) {
         seq_poll();
-        xram0_read(to, get_pattern_xram_addr(cur_pattern, row, b.ch0), clip_chans * sizeof(PatternCell));
-        to += clip_chans;
+        xram0_read(line, get_pattern_xram_addr(cur_pattern, row, b.ch0), size);
+        xram0_write(to, line, size);
+        to += size;
     }
     draw_status_message(selecting ? "COPIED" : "COPIED PATTERN");
 }
@@ -75,9 +79,12 @@ void block_paste(bool mix) {
 
     undo_begin(EDIT_ONCE, 0);
     edit_busy = true;
-    const PatternCell* cell = clip;
+    uint8_t size = clip_chans * sizeof(PatternCell);
+    uint16_t from = CLIP_XRAM;
     for (uint8_t r = 0; r < clip_rows; r++) {
-        for (uint8_t c = 0; c < clip_chans; c++, cell++) {
+        xram0_read(line, from, size);
+        from += size;
+        for (uint8_t c = 0; c < clip_chans; c++) {
             uint8_t row = row0 + r, ch = ch0 + c;
             if (row > 31 || ch > 8) continue;
             if (mix) {
@@ -85,7 +92,7 @@ void block_paste(bool mix) {
                 read_cell(cur_pattern, row, ch, &there);
                 if (there.note || there.effect) continue;
             }
-            edit_cell(cur_pattern, row, ch, cell);
+            edit_cell(cur_pattern, row, ch, &line[c]);
         }
         seq_poll();
     }
@@ -117,4 +124,28 @@ static void erase(PatternCell* cell) {
 
 void block_erase(Block b) {
     block_each(b, EDIT_ONCE, erase);
+}
+
+void block_shift_rows(bool insert, bool all) {
+    Block b = block_selected();
+    if (all) {
+        b.ch0 = 0;
+        b.ch1 = 8;
+    }
+    undo_begin(EDIT_ONCE, 0);
+    edit_busy = true;
+    // The last row to be written gets nothing
+    uint8_t row = insert ? 31 : b.row0, end = insert ? b.row0 : 31;
+    while (true) {
+        uint8_t from = insert ? row - 1 : row + 1;
+        for (uint8_t ch = b.ch0; ch <= b.ch1; ch++) {
+            PatternCell cell = {0, 0, 0, 0};
+            if (row != end) read_cell(cur_pattern, from, ch, &cell);
+            edit_cell(cur_pattern, row, ch, &cell);
+        }
+        seq_poll();
+        if (row == end) break;
+        row = from;
+    }
+    edit_busy = false;
 }

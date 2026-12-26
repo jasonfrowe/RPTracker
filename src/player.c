@@ -1,4 +1,5 @@
 #include <rp6502.h>
+#include <stddef.h>
 #include <string.h>
 #include "player.h"
 #include "block.h"
@@ -7,6 +8,7 @@
 #include "input.h"
 #include "midi.h"
 #include "opl.h"
+#include "patch.h"
 #include "screen.h"
 #include "sequencer.h"
 #include "song.h"
@@ -15,6 +17,9 @@
 // UI Toggle: false = Volume/Instrument, true = 16-bit Effect
 bool effect_view_mode = false;
 bool is_follow_mode = true;
+
+bool effect_typing = false;
+uint8_t effect_digit = 0;
 
 uint8_t current_instrument = 0;
 uint8_t current_octave = 3;
@@ -104,7 +109,7 @@ static void piano_keys(void) {
     key_channel = cur_channel;
     fx_live(key_channel, key_note, current_instrument, current_volume, 0, 0);
 
-    if (edit_mode) {
+    if (edit_mode && !patch_editing) {
         PatternCell c;
         read_cell(cur_pattern, cur_row, cur_channel, &c);
         c.note = key_note;
@@ -125,6 +130,52 @@ static void piano_keys(void) {
 static uint8_t nudge_nibble(uint8_t byte, bool high, int8_t delta) {
     if (high) return byte + (uint8_t)(delta * 16);
     return (byte & 0xF0) | ((byte + delta) & 0x0F);
+}
+
+// ============================================================================
+// TYPING EFFECTS
+// ============================================================================
+
+static void stop_typing(void) {
+    if (effect_typing) render_row(cur_row);
+    effect_typing = false;
+}
+
+static void start_typing(void) {
+    block_clear();
+    effect_view_mode = true;
+    effect_typing = true;
+    effect_digit = 0;
+    render_row(cur_row);
+}
+
+static void type_digit(uint8_t digit) {
+    block_clear();
+    PatternCell c;
+    read_cell(cur_pattern, cur_row, cur_channel, &c);
+    uint8_t shift = 12 - effect_digit * 4;
+    c.effect = (c.effect & ~(0xFU << shift)) | (uint16_t)digit << shift;
+    undo_begin(EDIT_EFFECT, get_pattern_xram_addr(cur_pattern, cur_row, cur_channel));
+    edit_cell(cur_pattern, cur_row, cur_channel, &c);
+    render_row(cur_row);
+    effect_digit = (effect_digit + 1) & 3;
+    if (!effect_digit) cursor_down();
+}
+
+static void typing_keys(void) {
+    for (uint8_t i = 0; i < 16; i++) {
+        uint8_t k = i == 0 ? KEY_0 : i < 10 ? KEY_1 + i - 1 : KEY_A + i - 10;
+        if (key_pressed(k)) type_digit(i);
+    }
+    if (key_pressed(KEY_BACKSPACE) || key_pressed(KEY_DELETE)) {
+        PatternCell c;
+        read_cell(cur_pattern, cur_row, cur_channel, &c);
+        c.effect = 0;
+        undo_begin(EDIT_ONCE, 0);
+        edit_cell(cur_pattern, cur_row, cur_channel, &c);
+        effect_digit = 0;
+        render_row(cur_row);
+    }
 }
 
 // What a key does to each cell of the selection
@@ -184,9 +235,10 @@ static void modify_volume_effects(int8_t delta) {
 }
 
 static void modify_instrument(int8_t delta) {
+    stop_typing();
     effect_view_mode = false; // So that the instrument shows
     nudge = delta;
-    if (is_shift_down()) block_each(block_selected(), EDIT_INSTRUMENT, nudge_cell_instrument);
+    if (is_shift_down() && !patch_editing) block_each(block_selected(), EDIT_INSTRUMENT, nudge_cell_instrument);
     else select_instrument(current_instrument + delta);
 }
 
@@ -246,7 +298,7 @@ static void handle_song_order_input(void) {
 static void handle_editing(void) {
     if (!edit_mode) return;
 
-    if (key_pressed(KEY_BACKSPACE) || key_pressed(KEY_DELETE)) {
+    if (!effect_typing && (key_pressed(KEY_BACKSPACE) || key_pressed(KEY_DELETE))) {
         block_erase(block_selected());
         block_clear();
     }
@@ -279,15 +331,25 @@ static void toggle_song_mode(void) {
 static void ctrl_keys(void) {
     if (key_pressed(KEY_S)) open_dialog(DIALOG_SAVE);
     if (key_pressed(KEY_O)) ask_load();
-    if (key_pressed(KEY_C)) block_copy();
+    if (key_pressed(KEY_C)) {
+        if (patch_editing) patch_copy();
+        else block_copy();
+    }
     if (key_pressed(KEY_X) && selecting) {
         block_copy();
         block_erase(block_selected());
         block_clear();
         draw_status_message("CUT");
     }
-    if (key_repeat(KEY_V)) block_paste(is_shift_down());
-    if (key_pressed(KEY_A)) block_column();
+    if (key_repeat(KEY_V)) {
+        if (patch_editing) patch_paste();
+        else block_paste(is_shift_down());
+    }
+    if (!patch_editing) {
+        if (key_pressed(KEY_A)) block_column();
+        if (key_repeat(KEY_I)) block_shift_rows(true, is_shift_down());
+        if (key_repeat(KEY_D)) block_shift_rows(false, is_shift_down());
+    }
     if (key_repeat(KEY_Z)) {
         if (is_shift_down()) draw_status_message(redo() ? "REDONE" : "NO MORE REDO");
         else draw_status_message(undo() ? "UNDONE" : "NO MORE UNDO");
@@ -307,6 +369,70 @@ static void ctrl_keys(void) {
     }
 }
 
+static void grid_keys(void) {
+    int8_t rows = !!key_repeat(KEY_DOWN) - !!key_repeat(KEY_UP);
+    int8_t chans = !!key_repeat(KEY_RIGHT) - !!key_repeat(KEY_LEFT);
+    if (rows || chans) {
+        if (is_shift_down()) {
+            block_extend(rows, chans);
+        } else {
+            block_clear();
+            cur_row = (cur_row + rows) & 31; // Round the ends
+            uint8_t ch = cur_channel + chans;
+            if (effect_typing && chans) {
+                // Through the digits first
+                uint8_t digit = effect_digit + chans;
+                if (digit < 4) ch = cur_channel;
+                if (ch < 9) effect_digit = digit & 3;
+                render_row(cur_row);
+            }
+            if (ch < 9) cur_channel = ch;
+        }
+    }
+
+    handle_editing();
+    if (key_repeat(KEY_INSERT)) block_shift_rows(true, is_shift_down());
+    if (effect_typing) typing_keys();
+
+    if (key_repeat(KEY_LEFTBRACE)) modify_volume_effects(-1);
+    if (key_repeat(KEY_RIGHTBRACE)) modify_volume_effects(1);
+    if (key_repeat(KEY_SEMICOLON)) modify_effect_low(-1);
+    if (key_repeat(KEY_APOSTROPHE)) modify_effect_low(1);
+    if (key_repeat(KEY_MINUS)) modify_note(-1);
+    if (key_repeat(KEY_EQUAL)) modify_note(1);
+
+    if (key_pressed(KEY_SLASH)) {
+        stop_typing();
+        effect_view_mode = !effect_view_mode;
+    }
+    if (key_pressed(KEY_BACKSLASH) || key_pressed(KEY_HASHTILDE)) {
+        if (effect_typing) stop_typing();
+        else start_typing();
+    }
+}
+
+static void patch_keys(void) {
+    int8_t dx = !!key_repeat(KEY_RIGHT) - !!key_repeat(KEY_LEFT);
+    int8_t dy = !!key_repeat(KEY_DOWN) - !!key_repeat(KEY_UP);
+    if (dx || dy) patch_move(dx, dy);
+
+    int8_t delta = !!key_repeat(KEY_EQUAL) - !!key_repeat(KEY_MINUS) + !!key_repeat(KEY_RIGHTBRACE) - !!key_repeat(KEY_LEFTBRACE);
+    if (delta) patch_nudge(is_shift_down() ? delta * 4 : delta);
+    if (key_pressed(KEY_DELETE) || key_pressed(KEY_BACKSPACE)) patch_reset();
+}
+
+// Out of whatever it's in. False if that's nothing
+bool player_escape(void) {
+    if (effect_typing) stop_typing();
+    else if (selecting) block_clear();
+    else if (patch_editing) {
+        patch_editing = false;
+        update_dashboard();
+    }
+    else return false;
+    return true;
+}
+
 void player_keys(void) {
     if (is_ctrl_down()) {
         release_key();
@@ -323,22 +449,19 @@ void player_keys(void) {
         }
     }
 
-    int8_t rows = !!key_repeat(KEY_DOWN) - !!key_repeat(KEY_UP);
-    int8_t chans = !!key_repeat(KEY_RIGHT) - !!key_repeat(KEY_LEFT);
-    if (rows || chans) {
-        if (is_shift_down()) {
-            block_extend(rows, chans);
-        } else {
-            block_clear();
-            cur_row = (cur_row + rows) & 31; // Round the ends
-            uint8_t ch = cur_channel + chans;
-            if (ch < 9) cur_channel = ch;
-        }
+    if (key_pressed(KEY_TAB)) {
+        stop_typing();
+        block_clear();
+        patch_editing = !patch_editing;
+        update_dashboard();
     }
-
     if (key_pressed(KEY_SPACE)) edit_mode = !edit_mode;
-    handle_editing();
-    piano_keys();
+
+    if (patch_editing) patch_keys();
+    else grid_keys();
+
+    if (effect_typing) release_key();
+    else piano_keys();
 
     if (key_pressed(KEY_F1) && current_octave > 0) { current_octave--; update_dashboard(); }
     if (key_pressed(KEY_F2) && current_octave < 8) { current_octave++; update_dashboard(); }
@@ -362,23 +485,13 @@ void player_keys(void) {
     }
 
     if (key_repeat(KEY_F7)) {
-        set_bpm(is_shift_down() ? seq.bpm - 1 : seq.bpm + 1);
-        update_dashboard();
+        edit_bpm(is_shift_down() ? seq.bpm - 1 : seq.bpm + 1);
     }
 
     if (key_pressed(KEY_F8)) toggle_song_mode();
     if (key_repeat(KEY_F9)) change_pattern(-1);
     if (key_repeat(KEY_F10)) change_pattern(1);
     handle_song_order_input();
-
-    if (key_repeat(KEY_LEFTBRACE)) modify_volume_effects(-1);
-    if (key_repeat(KEY_RIGHTBRACE)) modify_volume_effects(1);
-    if (key_repeat(KEY_SEMICOLON)) modify_effect_low(-1);
-    if (key_repeat(KEY_APOSTROPHE)) modify_effect_low(1);
-    if (key_repeat(KEY_MINUS)) modify_note(-1);
-    if (key_repeat(KEY_EQUAL)) modify_note(1);
-
-    if (key_pressed(KEY_SLASH)) effect_view_mode = !effect_view_mode;
 }
 
 // ============================================================================
@@ -437,7 +550,7 @@ void midi_process_note_on(uint8_t chan, uint8_t note, uint8_t velocity) {
 
     uint8_t row = record_row();
     midi_note_rows[ch] = row;
-    if (edit_mode) {
+    if (edit_mode && !patch_editing) {
         PatternCell c;
         read_cell(cur_pattern, row, ch, &c);
         c.note = play_note;
@@ -461,7 +574,7 @@ void midi_process_note_off(uint8_t chan, uint8_t note) {
     OPL_NoteOff(ch);
     fx_reset(ch);
     midi_notes[ch] = 0;
-    if (!edit_mode) return;
+    if (!edit_mode || patch_editing) return;
 
     if (seq.is_playing) {
         uint8_t row = record_row();
@@ -496,22 +609,12 @@ void midi_process_program_change(uint8_t chan, uint8_t program) {
     select_instrument((uint8_t)patch_idx);
 }
 
-// A register of the current instrument, and of the channels that are playing it
-static void edit_patch(uint8_t* field, uint8_t reg, const uint8_t* offsets, uint8_t val) {
-    if (*field != val) settings_changed = true;
-    *field = val;
-    OPL_ForgetPatches();
-    for (uint8_t ch = 0; ch < 9; ch++) {
-        if (voices[ch].inst != current_instrument) continue;
-        // The carrier's level is the volume's, but for the Key Scale Level: the next note has that
-        if (reg == 0x40 && offsets == opl_car_offsets) continue;
-        OPL_Write(reg + (offsets ? offsets[ch] : ch), val);
-    }
-    update_dashboard();
+static void knob(uint8_t byte, uint8_t val) {
+    undo_begin(EDIT_KNOB, (uint16_t)current_instrument << 8 | byte);
+    edit_patch(current_instrument, byte, val);
 }
 
 void midi_process_cc(uint8_t chan, uint8_t cc_num, uint8_t cc_val) {
-    OPL_Patch* patch = &user_bank[current_instrument];
     uint8_t byte = (uint16_t)cc_val * 255 / 127;
 
     switch (cc_num) {
@@ -530,25 +633,24 @@ void midi_process_cc(uint8_t chan, uint8_t cc_num, uint8_t cc_val) {
             break;
             
         case 76: // Knob 3 -> BPM (60-240)
-            set_bpm(60 + ((uint16_t)cc_val * 180 / 127));
-            update_dashboard();
+            edit_bpm(60 + ((uint16_t)cc_val * 180 / 127));
             break;
 
         case 77: // Knob 4 -> Feedback Select (0-15)
-            edit_patch(&patch->feedback, 0xC0, NULL, cc_val >> 3);
+            knob(offsetof(OPL_Patch, feedback), cc_val >> 3);
             break;
 
         // --- OP1 (Modulator) CCs ---
-        case 93: edit_patch(&patch->m_ave, 0x20, opl_mod_offsets, byte); break;    // Knob 5: MULT/VIB
-        case 18: edit_patch(&patch->m_ksl, 0x40, opl_mod_offsets, byte); break;    // Knob 6: KSL/LEV
-        case 19: edit_patch(&patch->m_atdec, 0x60, opl_mod_offsets, byte); break;  // Knob 7: ATT/DEC
-        case 16: edit_patch(&patch->m_susrel, 0x80, opl_mod_offsets, byte); break; // Knob 8: SUS/REL
+        case 93: knob(offsetof(OPL_Patch, m_ave), byte); break;    // Knob 5: MULT/VIB
+        case 18: knob(offsetof(OPL_Patch, m_ksl), byte); break;    // Knob 6: KSL/LEV
+        case 19: knob(offsetof(OPL_Patch, m_atdec), byte); break;  // Knob 7: ATT/DEC
+        case 16: knob(offsetof(OPL_Patch, m_susrel), byte); break; // Knob 8: SUS/REL
 
         // --- OP2 (Carrier) CCs ---
-        case 82: edit_patch(&patch->c_ave, 0x20, opl_car_offsets, byte); break;    // Fader 1: MULT/VIB
-        case 83: edit_patch(&patch->c_ksl, 0x40, opl_car_offsets, byte); break;    // Fader 2: KSL/LEV
-        case 85: edit_patch(&patch->c_atdec, 0x60, opl_car_offsets, byte); break;  // Fader 3: ATT/DEC
-        case 17: edit_patch(&patch->c_susrel, 0x80, opl_car_offsets, byte); break; // Fader 4: SUS/REL
+        case 82: knob(offsetof(OPL_Patch, c_ave), byte); break;    // Fader 1: MULT/VIB
+        case 83: knob(offsetof(OPL_Patch, c_ksl), byte); break;    // Fader 2: KSL/LEV
+        case 85: knob(offsetof(OPL_Patch, c_atdec), byte); break;  // Fader 3: ATT/DEC
+        case 17: knob(offsetof(OPL_Patch, c_susrel), byte); break; // Fader 4: SUS/REL
 
         case 1: // Mod Wheel -> Vibrato Depth
             mod_wheel = cc_val;

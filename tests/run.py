@@ -582,10 +582,10 @@ def edits_on_time(t):
                 s.put(r, ch, C4 + ch, pat=p)
     t.song(s).tap("space").tap("f6").play(True)("run 4", "release enter").tap("f10").tap("f10").tap("lctrl", "a").tap("lctrl", "a").tap("lctrl", "c")
     t.s += ["wait seq+%d 2 300" % SEQ_ROW]
-    keys = ["equal", "minus", "lctrl z", "lctrl y", "lctrl a", "lctrl v"]
+    keys = ["equal", "minus", "lctrl z", "lctrl y", "lctrl a", "lctrl v", "lctrl lshift i", "lctrl lshift d"]
     for i in range(300):
-        if i % 12 == 0: t(*(f"press {k}" for k in keys[i // 12 % 6].split()))
-        if i % 12 == 6: t(*(f"release {k}" for k in keys[i // 12 % 6].split()))
+        if i % 12 == 0: t(*(f"press {k}" for k in keys[i // 12 % 8].split()))
+        if i % 12 == 6: t(*(f"release {k}" for k in keys[i // 12 % 8].split()))
         t.watch(1)
     got = hits(t.frames())[1:]
     on_time([g - got[0] for g in got], range(0, 600, 6), 46)
@@ -726,6 +726,112 @@ def save_fails(t):
     assert out == ["02"] and (t.dir / "TEST.RPT").read_bytes() == old, out
 
 
+PATCH = "01 4B F1 50 00 01 00 D2 76 00 06".split()     # What Song gives every instrument
+
+
+def changed(line):
+    """An instrument that was dumped: only the bytes that aren't as they were"""
+    return {i: b for i, (a, b) in enumerate(zip(PATCH, line.split())) if a != b}
+
+
+def patch_edit(t):
+    """Every kind of setting, each going back by itself"""
+    t.song(Song()).tap("tab")
+    t.tap("equal").get("user_bank", 11)                             # 0: attack is at its end
+    t.tap("minus").tap("right").tap("equal").get("user_bank", 11)   # 1: attack less, decay more, in the same byte
+    t.tap("lctrl", "z").get("user_bank", 11)                        # 2
+    t.tap("lctrl", "z").get("user_bank", 11)                        # 3
+    t.tap("down").tap("down").tap("equal").tap("down").tap("equal").get("user_bank", 11)     # 4: wave, key level
+    t.tap("left").tap("lshift", "equal").get("user_bank", 11)       # 5: four louder
+    t.tap("right").tap("right").tap("equal").tap("down").tap("equal").get("user_bank", 11)   # 6: the carrier has no level; tremolo
+    t.tap("down").tap("down").tap("equal").tap("right").tap("equal").get("user_bank", 11)    # 7: feedback, additive
+    out = [changed(l) for l in t.run().splitlines()]
+    five = {4: "01", 1: "47"}
+    assert out[:4] == [{}, {2: "E2"}, {2: "E1"}, {}], out
+    # The key level's bits are the other way about: 1.5 dB is 2. It was 1, 3 dB, and is now 6
+    assert out[4] == {4: "01", 1: "CB"} and out[5] == {4: "01", 1: "C7"}, out
+    assert out[6] == {**out[5], 5: "81"} and out[7] == {**out[6], 10: "09"}, out
+
+
+def patch_live(t):
+    """What's held changes as it sounds, also by undoing; and only the channels with that instrument"""
+    s = Song().put(0, 1, note=C4)
+    t.song(s).tap("tab")("press z", "run 6").watch(1).tap("minus").watch(1)
+    for k in ["right"] * 3 + ["down"] * 3:
+        t.tap(k)
+    f = t.tap("equal").watch(1)("release z", "run 4").tap("lctrl", "z").tap("lctrl", "z").watch(1).frames()
+    assert [x.regs[0x60] for x in f] == [0xF1, 0xE1, 0xE1, 0xF1], [hex(x.regs[0x60]) for x in f]
+    assert [x.regs[0x43] for x in f] == [0, 0, 0x80, 0], [hex(x.regs[0x43]) for x in f]
+
+
+def patch_copy(t):
+    """To another instrument; and back to the bank's; and nothing is recorded meanwhile"""
+    t.song(Song()).tap("space").tap("tab").tap("minus").tap("z").tap("lctrl", "c").tap("f4").tap("lctrl", "v").get("user_bank+11", 11)
+    t.tap("delete").get("user_bank+11", 11).get("gm_bank+11", 11).tap("lctrl", "z").get("user_bank+11", 11).get("xram:0", 5)
+    out = t.tap("0x29").tap("x").get("xram:0", 5).run().splitlines()
+    assert changed(out[0]) == {2: "E1"} and out[1] == out[2] != out[0] == out[3] and out[4].split()[0] == "00" and out[5].split()[0] == "3E", out
+
+
+def patch_saved(t):
+    """An instrument counts as a change, and is in the file"""
+    t.song(Song()).tap("tab").tap("minus").tap("lctrl", "o", then=20).get("dialog").tap("s").tap("enter", then=80)
+    assert t.run().split()[0] == "02" and (t.dir / "TEST.RPT").read_bytes()[12] == 0xE1
+
+
+def typing(t):
+    """Four digits and on to the next row; what's there can be changed by the digit; no notes, even with Record on"""
+    t.song(Song().put(1, note=C4, effect=0x1111)).tap("space").tap("0x31")
+    for k in "a207" "f":
+        t.tap(k)
+    t.tap("right").tap("3").get("xram:0", 1440).get("cur_row").tap("lctrl", "z").get("xram:0", 1440)
+    out = t.tap("lctrl", "z").tap("0x31").tap("z").get("xram:0", 1440).run()
+    lines = out.splitlines()
+    one = cells(out)
+    assert one == {(0, 0): (0, 0, 0, 0xA207), (1, 0): (C4, LEAD, 63, 0xF131)}, one
+    at = next(i for i, l in enumerate(lines) if len(l.split()) == 1)
+    rest = "\n".join(lines[at + 1:])
+    assert lines[at] == "01" and cells(rest) == {**one, (1, 0): (C4, LEAD, 63, 0x1111)}, (lines[at], cells(rest))
+    assert cells(rest, 1)[1, 0][3] == 0x1111 and cells(rest, 1)[0, 0][3] == 0 and cells(rest, 1)[0, 0][0], cells(rest, 1)
+
+
+def typing_playing(t):
+    """The cursor stays put while the song plays"""
+    s = Song()
+    for r in range(32):
+        s.put(r, 0, C4)
+    t.song(s).play()("run 30", "release enter").tap("0x31").get("cur_row").tap("1", then=20).tap("2", then=20).tap("3", then=20).get("cur_row")
+    out = t.tap("4").get("cur_row").tap("0x31", then=30).get("cur_row").run().split()
+    assert out[0] == out[1] and int(out[2], 16) == int(out[0], 16) + 1 and out[3] != out[2], out
+
+
+def rows(t):
+    """Rows go in and come out, of a channel, all of them, or what's selected"""
+    s = scale().put(31, 0, C4 + 40)
+    t.song(s).tap("space").tap("down").tap("lctrl", "i").get("xram:0", 1440).tap("lctrl", "z").get("xram:0", 1440)
+    t.tap("lctrl", "lshift", "d", then=30).get("xram:0", 1440).tap("lctrl", "z", then=30)
+    select(t, 0, 1).tap("insert", then=30).get("xram:0", 1440)
+    out = t.run()
+    src = cells(s.cells[:1440].hex(" ").upper())
+    move = lambda chans, by, at: {(r + by if c in chans and r >= at else r, c): v for (r, c), v in src.items()
+                                  if not (c in chans and (r + by > 31 or by < 0 and r == at + by + 1))}
+    assert cells(out) == move([0], 1, 1) and cells(out, 1) == src, cells(out)
+    want = {(r - 1 if r > 1 else r, c): v for (r, c), v in src.items() if r != 1}
+    assert cells(out, 2) == want, cells(out, 2)
+    assert cells(out, 3) == move([0, 1], 1, 1), cells(out, 3)
+
+
+def memory(t):
+    """There's a KB for the stack, and it never comes near using it up"""
+    t.song((ROOT / "music/DEMO.RPT").read_bytes())
+    t.args = ["--memfill", "85", *t.args]
+    t.tap("space").tap("lctrl", "a").tap("lctrl", "c").tap("lctrl", "v", then=30).tap("lctrl", "z", then=30).tap("lctrl", "o", then=30).tap("d", then=30).tap("0x29")
+    t.play(True)("run 300").tap("tab").tap("equal").tap("lctrl", "e", then=300)
+    out = t("dump __heap_start ($FF00-address(__heap_start))").run()
+    free = bytes.fromhex("".join(l for l in out.splitlines() if re.fullmatch(r"([0-9A-F]{2} ?)+", l.strip())))
+    gap = max(len(m) for m in re.findall(b"U+", free))
+    assert len(free) >= 1024 and gap >= 768, (len(free), gap)
+
+
 def files_many(t):
     """More than there's room for"""
     for i in range(200):
@@ -740,7 +846,8 @@ TESTS |= {f"echo_{b}": echo(b) for b in (125, 150)}
 TESTS |= {f"vibrato_{n}": vibrato(i) for i, n in enumerate(("sine", "triangle", "square"))}
 TESTS |= {f.__name__: f for f in (busy, strum, cut, cut_arp, echo_again, retrigger, portamento, slide, slide_tempo, vibrato_off, tremolo, fine,
                                   generator, stop, layers, save_load, not_a_song, export, vgm, keyboard, transpose, follow, undo, undo_noop,
-                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time, unsaved, unsaved_same_step, unsaved_save, unsaved_discard, save_cut_off, save_fails,
+                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time, unsaved, unsaved_same_step, unsaved_save, unsaved_discard, save_cut_off, save_fails, memory, patch_edit, patch_live,
+                                  patch_copy, patch_saved, typing, typing_playing, rows,
                                   files_many)}
 TESTS |= {"demo": demo("DEMO", 12, [2, 3, 2, 5, 4, 5, 6, 7, 6, 7, 8, 9]), "chopper": demo("CHOPPER", 8, list(range(8)))}
 

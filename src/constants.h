@@ -15,8 +15,9 @@
 #define NAMES_SIZE       (TEXT_CONFIG - NAMES_XRAM)
 #define TEXT_CONFIG      0xC000
 #define TEXT_ADDR        (TEXT_CONFIG + 16)
-#define EXPORT_BUF_XRAM  0xF850  // Export staging, from the end of the text to the OPL2
-#define EXPORT_BUF_SIZE  (OPL_ADDR - EXPORT_BUF_XRAM)
+#define EXPORT_BUF_XRAM  NAMES_XRAM // Export staging: there's no dialog meanwhile
+#define EXPORT_BUF_SIZE  NAMES_SIZE
+#define CLIP_XRAM        0xF850  // The clipboard, a pattern, from the end of the text to the OPL2
 #define OPL_ADDR         0xFE00  // The OPL2's 256 registers: must start a page
 #define KEYBOARD_INPUT   0xFFA0
 

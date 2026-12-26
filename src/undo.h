@@ -10,6 +10,7 @@
 typedef enum {
     EDIT_ONCE,       // Always a step of its own
     EDIT_VOLUME, EDIT_INSTRUMENT, EDIT_EFFECT, EDIT_NOTE, EDIT_ORDER, EDIT_LENGTH,
+    EDIT_BPM, EDIT_PATCH, EDIT_KNOB,
     EDIT_CHORD,      // A row, while it's stopped
     EDIT_TAKE        // What's recorded in one pass of a pattern
 } EditKind;
@@ -18,6 +19,8 @@ void undo_begin(EditKind kind, uint16_t place);
 void edit_cell(uint8_t pat, uint8_t row, uint8_t chan, const PatternCell* cell);
 void edit_order(uint8_t slot, uint8_t pattern);
 void edit_length(uint8_t length);
+void edit_bpm(uint8_t bpm);
+void edit_patch(uint8_t inst, uint8_t byte, uint8_t val);
 
 bool undo(void);
 bool redo(void);

@@ -27,6 +27,7 @@ target_sources(RPTracker PRIVATE
     src/undo.c
     src/block.c
     src/files.c
+    src/patch.c
 )
 
 # What plays every frame, and draws the grid, for speed

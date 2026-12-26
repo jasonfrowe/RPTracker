@@ -17,7 +17,6 @@ static uint8_t seen; // The last frame that was played
 void set_bpm(uint8_t bpm) {
     if (bpm < 60) bpm = 60;
     if (bpm > 240) bpm = 240;
-    if (bpm != seq.bpm) settings_changed = true;
     seq.bpm = bpm;
     fx_tempo();
 }

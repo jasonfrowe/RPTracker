@@ -22,6 +22,8 @@ void block_clear(void);
 void block_copy(void);                   // With nothing selected, the pattern
 void block_paste(bool mix);              // mix: only onto empty cells
 void block_erase(Block b);
+// Makes a row at the cursor or takes one away, in the selected channels or all: what's below it moves
+void block_shift_rows(bool insert, bool all);
 // Each cell that fn changes
 void block_each(Block b, EditKind kind, void (*fn)(PatternCell* cell));
 

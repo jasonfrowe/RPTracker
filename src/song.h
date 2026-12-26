@@ -15,7 +15,6 @@ extern char active_filename[64];
 
 extern bool is_dialog_active;
 extern enum Dialog { DIALOG_SAVE, DIALOG_LOAD, DIALOG_UNSAVED } dialog;
-extern bool settings_changed;  // The BPM or an instrument, which undo doesn't have
 extern char dialog_buffer[13];
 
 uint8_t read_order_xram(uint8_t index);

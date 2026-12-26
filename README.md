@@ -29,7 +29,7 @@ These keys adjust the settings used when recording **new** notes.
     *   *ON (Green):* Grid follows the playhead.
     *   *OFF (Red):* Grid stays put while music plays in the background. In Song Mode another pattern can be edited meanwhile; the slot that's playing is green in the sequence.
 *   **F7 / SHIFT + F7**: **Increase / Decrease BPM.** Hold to repeat. Adjusts the song tempo (60-240 BPM, default 150). Display updates in real-time on the dashboard.
-*   **ESC**: **Emergency Panic.** Immediate silence on all channels. With a selection, it only clears that.
+*   **ESC**: **Emergency Panic.** Immediate silence on all channels. With a selection, while typing effects or in the instrument editor, it only leaves that.
 
 ### 4. Editing & Grid Commands
 *   **Spacebar**: Toggle **Record Mode** (ON/OFF).
@@ -38,7 +38,7 @@ These keys adjust the settings used when recording **new** notes.
 *   **Ctrl + R**: Toggle **Append / Overwrite** recording method.
     *   *APP (Cyan REC HUD):* Append / Overdub Mode. Keeps existing notes, recording new hits on top. Ideal for layering loops.
     *   *OVR (Magenta REC HUD):* Tape-style Overwrite Mode. Erases existing note data on the active channel(s) as the playhead advances, replacing it with your live play.
-*   **Ctrl + Z**: **Undo**, and **Ctrl + Y** (or Ctrl + SHIFT + Z): **Redo.** Hold to repeat. They cover notes, effects, blocks, the sequence and the song's length, but not the BPM or instruments changed with MIDI knobs. A held key is one step, and so is a chord, or what's recorded in one pass of a pattern. The last 1024 changed cells are kept: three whole patterns, or hundreds of small edits. Loading a song forgets them.
+*   **Ctrl + Z**: **Undo**, and **Ctrl + Y** (or Ctrl + SHIFT + Z): **Redo.** Hold to repeat. They cover notes, effects, blocks, the sequence, the song's length, the BPM and instruments, also when a MIDI knob changes them. A held key is one step, and so is a chord, or what's recorded in one pass of a pattern. The last 1024 changes of a cell or setting are kept: three whole patterns, or hundreds of small edits. Loading a song forgets them.
 *   **Backspace / Delete**: Clear the current cell (wipes Note, Ins, Vol, and Effect), or the selection.
 *   **Grave ( ` )**: Insert **Note Off** (`===`) and **Kill Effect** (`F000`).
 *   **- / =**: **Transpose** the note in the current cell by **1 semitone**.
@@ -46,6 +46,8 @@ These keys adjust the settings used when recording **new** notes.
 *   **ALT + - / =**: **Transpose Column.** Transposes the entire channel in the current pattern.
 *   **SHIFT + F3 / F4**: Change the **Instrument** of the current cell only.
 *   **SHIFT + [ / ]**: Adjust the **Volume** of the current cell only.
+*   **\\**: **Type effects.** See [Effect Mode](#-effect-mode-toggle-with-).
+*   **Ctrl + I** (or Insert): **Insert a row** at the cursor, in this channel or the selected ones: what's below moves down, and the last row is lost. **Ctrl + D**: **Delete the row**, and what's below moves up. With **SHIFT**, both do it in all nine channels.
 
 ### 5. Pattern & Sequence Management
 *   **F9 / F10**: Jump to Previous / Next **Pattern ID** (The pattern currently on screen).
@@ -78,6 +80,34 @@ tools/rpt2vgm.py SONG.RPT --once --title "My Song" --author "Me"
 
 `--once` leaves out the loop, and lets the last notes ring.
 
+
+## 🎚 Instrument Editor (Tab)
+
+**Tab** goes to the operators' panels and back. Every instrument belongs to the song and is saved with it. Changes are heard at once: hold a key, or let the song play.
+
+*   **Arrow Keys**: Choose a setting. **- / =** or **[ / ]**: Change it; with SHIFT, by 4.
+*   **F3 / F4**: Previous / next instrument. The piano keys play it, and record nothing here.
+*   **Ctrl + C / V**: Copy the whole instrument, and paste it over another.
+*   **Backspace / Delete**: Back to the original of the built-in bank.
+*   **Ctrl + Z / Y** undo and redo here too. **ESC** or **Tab** leaves.
+
+Each operator has these. The **modulator** shapes the tone, and the **carrier** is what's heard:
+
+| Setting | Range | |
+| --- | --- | --- |
+| **ATTACK**, **DECAY**, **RELEASE** | `0` - `F` | Speeds: `F` is the fastest. An attack of `0` is silent |
+| **SUSTAIN** | `0` - `F` | How far the decay falls: `0` stays loud, `F` goes to silence |
+| **HOLD** | ON / OFF | ON stays at the sustain level while the key is down; OFF goes on fading |
+| **MULT** | `0` - `F` | Its frequency, as a multiple of the note's (`0` is a half) |
+| **WAVE** | SINE, HALF, ABS, QRTR | Sine, its upper half, both halves upwards, and quarters |
+| **LEVEL** | `00` - `3F` | The modulator's: more is brighter. The carrier's is the note's volume |
+| **KEYLEV** | OFF, 1.5, 3.0, 6.0 | Higher notes are softer, by this many dB an octave |
+| **KEYRATE** | ON / OFF | Higher notes have quicker envelopes |
+| **TREMOLO**, **VIBRATO** | ON / OFF | The chip's own, at a fixed speed |
+
+**FEEDBK** (`0` - `7`) feeds the modulator back into itself, towards noise. **TYPE** is FM, or ADD to hear both operators side by side.
+
+---
 
 ## 🎛 MIDI Support
 
@@ -147,6 +177,8 @@ When in Effect Mode, the Instrument and Volume columns are replaced by a **4-dig
 *   **[ / ]**       : Change **Style**   (Digit 2 - `0X00`)
 *   **SHIFT + ' / ;**: Change **Param Hi** (Digit 3 - `00X0`)
 *   **' / ;**       : Change **Param Lo** (Digit 4 - `000X`)
+
+**To type them, press \\**: the next digit is highlighted, and `0`-`9` and `A`-`F` go in. After four it moves on to the next row. Left and right go through the digits and channels; Backspace or Delete clears the effect and leaves the note. The piano is off meanwhile, and the grid doesn't follow the music. **\\** or ESC ends it.
 
 ### 🎹 Effect Command 1: Advanced Arpeggio (1SDT)
 The Arpeggio engine retriggers the note on every cycle step to ensure a crisp, high-speed attack.

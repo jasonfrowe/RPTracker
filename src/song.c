@@ -23,7 +23,6 @@ char active_filename[64] = "UNTITLED.RPT";
 char dialog_buffer[13];        // 8.3
 static uint8_t dialog_pos = 0;
 enum Dialog dialog;
-bool settings_changed = false;
 static enum { THEN_NOTHING, THEN_LOAD, THEN_QUIT } then; // Once it's saved, or needn't be
 bool is_dialog_active = false;
 
@@ -104,8 +103,6 @@ _Static_assert(sizeof(Header) == 10, "as in the files");
 
 bool save_song(const char* filename) {
     uint16_t mark = undo_mark();
-    bool settings = settings_changed;
-    settings_changed = false;
     Header h = {{'R', 'P', 'T', '4'}, current_octave, current_volume, song_length, seq.bpm};
     // To another file first: the old one is whole until the new one is, whatever happens to the power.
     // The dialog can't type a $, so it's nobody's song
@@ -130,8 +127,6 @@ bool save_song(const char* filename) {
     if (ok) {
         set_filename(filename);
         undo_saved(mark);
-    } else {
-        settings_changed |= settings;
     }
     draw_status_message(ok ? "SAVED" : "SAVE FAILED");
     return ok;
@@ -182,7 +177,6 @@ void load_song(const char* filename) {
     current_volume = h.volume > 63 ? 63 : h.volume;
     song_length = h.length;
     set_bpm(h.bpm > 240 ? 240 : (uint8_t)h.bpm);
-    settings_changed = false;
     cur_pattern = read_order_xram(0);
     set_filename(filename);
     refresh_all_ui();
@@ -219,7 +213,7 @@ static void go_on(void) {
 
 static void ask(uint8_t next) {
     then = next;
-    if (undo_is_saved() && !settings_changed) go_on();
+    if (undo_is_saved()) go_on();
     else open_dialog(DIALOG_UNSAVED);
 }
 

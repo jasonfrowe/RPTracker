@@ -12,6 +12,8 @@ extern uint8_t current_octave;
 extern uint8_t current_instrument;
 extern uint8_t current_volume;
 extern bool effect_view_mode;
+extern bool effect_typing;        // Digits go into the effect at the cursor,
+extern uint8_t effect_digit;      // to this one of the four
 extern bool is_follow_mode;
 extern bool midi_polyphonic;
 
@@ -19,6 +21,7 @@ extern bool midi_polyphonic;
 
 void player_init(void);
 void player_keys(void);           // Every frame
+bool player_escape(void);
 void player_panic(void);
 void player_release_all(void);    // Forget what's held by hand
 bool player_is_live(uint8_t ch);  // A note is held there by hand, and the song leaves it alone
