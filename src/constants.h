@@ -10,7 +10,9 @@
 #define MAX_PATTERNS 32 // Maximum number of patterns
 
 // XRAM map
-// 0x0000 patterns (32 x 1440), 0xB400 order list (256), 0xC000 text plane
+// 0x0000 patterns (32 x 1440), 0xB400 order list (256), 0xB500 file names, 0xC000 text plane
+#define NAMES_XRAM       0xB500  // The load dialog's
+#define NAMES_SIZE       (TEXT_CONFIG - NAMES_XRAM)
 #define TEXT_CONFIG      0xC000
 #define TEXT_ADDR        (TEXT_CONFIG + 16)
 #define EXPORT_BUF_XRAM  0xF850  // Export staging, from the end of the text to the OPL2
@@ -40,6 +42,7 @@
 
 #define HUD_COL_HIGHLIGHT 18   // Dark Blue (Classic Tracker style)
 #define HUD_COL_SELECT_BG    21  // Brighter Blue (The active cell background)
+#define HUD_COL_SELECTION 30  // Teal
 #define HUD_COL_CURSOR    12  // Bright Blue (Modern style)
 
     

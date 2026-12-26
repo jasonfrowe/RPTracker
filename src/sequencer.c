@@ -3,11 +3,14 @@
 #include "sequencer.h"
 #include "effects.h"
 #include "opl.h"
+#include "export.h"
 #include "player.h"
 #include "screen.h"
 #include "song.h"
+#include "undo.h"
 
 SequencerState seq = {.bpm = 150};
+uint8_t seq_pass;
 
 static uint8_t seen; // The last frame that was played
 
@@ -24,6 +27,7 @@ void seq_start(uint8_t row) {
     if (is_song_mode) cur_pattern = read_order_xram(cur_order_idx);
     seq.pattern = cur_pattern;
     seq.pending = true;
+    seq_pass++;
     seq.is_playing = true;
 }
 
@@ -46,11 +50,11 @@ static void strike_row(void) {
     static PatternCell cells[9];
     _Static_assert(sizeof(cells) == 45, "a row in XRAM");
 
-    if (edit_mode && record_overwrite && seq.pattern == cur_pattern) {
+    if (edit_mode && record_overwrite && !edit_busy && !is_exporting && seq.pattern == cur_pattern) {
         static const PatternCell empty;
+        undo_begin(EDIT_TAKE, seq_pass);
         for (uint8_t ch = 0; ch < 9; ch++)
-            if (midi_polyphonic || ch == cur_channel) write_cell(seq.pattern, seq.row, ch, &empty);
-        render_row(seq.row);
+            if (midi_polyphonic || ch == cur_channel) edit_cell(seq.pattern, seq.row, ch, &empty);
     }
 
     // All of it at once: what plays uses the portals
@@ -66,6 +70,7 @@ static bool advance(void) {
     if (!is_song_mode) seq.pattern = cur_pattern;
     if (++seq.row < 32) return true;
     seq.row = 0;
+    seq_pass++;
     if (!is_song_mode) return true;
     bool more = ++seq.order < song_length;
     if (!more) seq.order = 0;

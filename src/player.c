@@ -1,6 +1,7 @@
 #include <rp6502.h>
 #include <string.h>
 #include "player.h"
+#include "block.h"
 #include "effects.h"
 #include "export.h"
 #include "input.h"
@@ -9,6 +10,7 @@
 #include "screen.h"
 #include "sequencer.h"
 #include "song.h"
+#include "undo.h"
 
 // UI Toggle: false = Volume/Instrument, true = 16-bit Effect
 bool effect_view_mode = false;
@@ -28,9 +30,6 @@ static uint8_t midi_note_rows[9]; // Where each was recorded
 
 static int8_t bend = 0;          // 1/32 semitones
 static uint8_t mod_wheel = 0;
-
-static uint8_t pattern_clipboard[PATTERN_SIZE];
-static bool clipboard_full = false;
 
 uint16_t get_pattern_xram_addr(uint8_t pat, uint8_t row, uint8_t chan) {
     return pat * PATTERN_SIZE + row * 45U + chan * 5U;
@@ -111,8 +110,9 @@ static void piano_keys(void) {
         c.note = key_note;
         c.inst = current_instrument;
         c.vol = current_volume;
-        write_cell(cur_pattern, cur_row, cur_channel, &c);
-        render_row(cur_row);
+        undo_begin(seq.is_playing ? EDIT_TAKE : EDIT_ONCE, seq_pass);
+        edit_cell(cur_pattern, cur_row, cur_channel, &c);
+        block_clear();
         // The sequencer moves it along if it's playing
         if (!seq.is_playing) cursor_down();
     }
@@ -127,91 +127,107 @@ static uint8_t nudge_nibble(uint8_t byte, bool high, int8_t delta) {
     return (byte & 0xF0) | ((byte + delta) & 0x0F);
 }
 
-static void modify_effect(bool high_byte, int8_t delta) {
-    PatternCell cell;
-    read_cell(cur_pattern, cur_row, cur_channel, &cell);
-    uint8_t hi = cell.effect >> 8, lo = (uint8_t)cell.effect;
-    if (high_byte) hi = nudge_nibble(hi, is_shift_down(), delta);
-    else lo = nudge_nibble(lo, is_shift_down(), delta);
-    cell.effect = ((uint16_t)hi << 8) | lo;
-    write_cell(cur_pattern, cur_row, cur_channel, &cell);
-    render_row(cur_row);
-}
+// What a key does to each cell of the selection
+static int8_t nudge;
 
-static uint8_t nudge_volume(uint8_t vol, int8_t delta) {
-    int8_t v = (int8_t)vol + delta;
+static uint8_t nudge_volume(uint8_t vol) {
+    int8_t v = (int8_t)vol + nudge;
     return v < 0 ? 0 : v > 63 ? 63 : v;
 }
 
+// One cell can be given anything, but a selection's empty cells stay empty
+static bool skips(bool empty) {
+    return selecting && empty;
+}
+
+static void nudge_cell_effect_hi(PatternCell* c) {
+    if (skips(!c->effect)) return;
+    c->effect = (uint16_t)nudge_nibble(c->effect >> 8, is_shift_down(), nudge) << 8 | (c->effect & 0xFF);
+}
+
+static void nudge_cell_effect_lo(PatternCell* c) {
+    if (skips(!c->effect)) return;
+    c->effect = (c->effect & 0xFF00) | nudge_nibble((uint8_t)c->effect, is_shift_down(), nudge);
+}
+
+static void nudge_cell_volume(PatternCell* c) {
+    if (skips(!c->note || c->note == 255)) return;
+    c->vol = nudge_volume(c->vol);
+}
+
+static void nudge_cell_instrument(PatternCell* c) {
+    if (skips(!c->note || c->note == 255)) return;
+    c->inst += nudge;
+}
+
+static void nudge_cell_note(PatternCell* c) {
+    if (c->note == 0 || c->note == 255) return;
+    int16_t n = (int16_t)c->note + nudge;
+    c->note = n < 12 ? 12 : n > 119 ? 119 : (uint8_t)n; // C-0 to B-8
+}
+
+static void modify_effect_low(int8_t delta) {
+    nudge = delta;
+    block_each(block_selected(), EDIT_EFFECT, nudge_cell_effect_lo);
+}
+
 static void modify_volume_effects(int8_t delta) {
+    nudge = delta;
     if (effect_view_mode) {
-        modify_effect(true, delta);
+        block_each(block_selected(), EDIT_EFFECT, nudge_cell_effect_hi);
     } else if (is_shift_down()) {
-        PatternCell cell;
-        read_cell(cur_pattern, cur_row, cur_channel, &cell);
-        cell.vol = nudge_volume(cell.vol, delta);
-        write_cell(cur_pattern, cur_row, cur_channel, &cell);
-        render_row(cur_row);
+        block_each(block_selected(), EDIT_VOLUME, nudge_cell_volume);
     } else {
-        current_volume = nudge_volume(current_volume, delta);
+        current_volume = nudge_volume(current_volume);
         update_dashboard();
     }
 }
 
 static void modify_instrument(int8_t delta) {
     effect_view_mode = false; // So that the instrument shows
-    if (is_shift_down()) {
-        PatternCell cell;
-        read_cell(cur_pattern, cur_row, cur_channel, &cell);
-        cell.inst += delta;
-        write_cell(cur_pattern, cur_row, cur_channel, &cell);
-        render_row(cur_row);
-    } else {
-        select_instrument(current_instrument + delta);
-    }
-}
-
-static bool transpose_cell(uint8_t row, int8_t amount, PatternCell* cell) {
-    read_cell(cur_pattern, row, cur_channel, cell);
-    if (cell->note == 0 || cell->note == 255) return false;
-    int16_t n = (int16_t)cell->note + amount;
-    cell->note = n < 12 ? 12 : n > 119 ? 119 : (uint8_t)n; // C-0 to B-8
-    write_cell(cur_pattern, row, cur_channel, cell);
-    render_row(row);
-    return true;
+    nudge = delta;
+    if (is_shift_down()) block_each(block_selected(), EDIT_INSTRUMENT, nudge_cell_instrument);
+    else select_instrument(current_instrument + delta);
 }
 
 static void modify_note(int8_t delta) {
     if (!edit_mode) return;
-    if (is_shift_down()) delta *= 12;
+    nudge = is_shift_down() ? delta * 12 : delta;
 
-    PatternCell cell;
+    Block b = block_selected();
     if (is_alt_down()) {
-        for (uint8_t row = 0; row < 32; row++) transpose_cell(row, delta, &cell);
-    } else if (transpose_cell(cur_row, delta, &cell) && !seq.is_playing) {
-        fx_live(cur_channel, cell.note, cell.inst, cell.vol > 63 ? 63 : cell.vol, 0, 0); // To hear it
+        b.row0 = 0;
+        b.row1 = 31;
     }
+    block_each(b, EDIT_NOTE, nudge_cell_note);
+
+    PatternCell c;
+    read_cell(cur_pattern, cur_row, cur_channel, &c);
+    if (!selecting && !is_alt_down() && !seq.is_playing && c.note && c.note != 255)
+        fx_live(cur_channel, c.note, c.inst, c.vol > 63 ? 63 : c.vol, 0, 0); // To hear it
 }
 
 static void change_pattern(int8_t delta) {
+    block_clear();
     cur_pattern = (cur_pattern + delta) & (MAX_PATTERNS - 1);
 }
 
 static void handle_song_order_input(void) {
     int8_t delta = key_repeat(KEY_F12) - key_repeat(KEY_F11);
     if (!delta) return;
+    block_clear();
 
     if (is_shift_down()) {
         // The pattern in this slot
         uint8_t p = read_order_xram(cur_order_idx);
-        write_order_xram(cur_order_idx, (p + delta) & (MAX_PATTERNS - 1));
+        undo_begin(EDIT_ORDER, cur_order_idx);
+        edit_order(cur_order_idx, (p + delta) & (MAX_PATTERNS - 1));
     } else if (is_alt_down()) {
         // The song's length
         uint16_t length = song_length + delta;
         if (length < 1 || length > MAX_ORDERS_USER) return;
-        song_length = length;
-        if (cur_order_idx >= song_length) cur_order_idx = song_length - 1;
-        if (seq.order >= song_length) seq.order = song_length - 1;
+        undo_begin(EDIT_LENGTH, 0);
+        edit_length((uint8_t)length);
     } else if (delta > 0) {
         cur_order_idx = cur_order_idx + 1 < song_length ? cur_order_idx + 1 : 0;
     } else {
@@ -227,33 +243,20 @@ static void handle_song_order_input(void) {
     update_dashboard();
 }
 
-static void pattern_copy(void) {
-    xram0_read(pattern_clipboard, get_pattern_xram_addr(cur_pattern, 0, 0), PATTERN_SIZE);
-    clipboard_full = true;
-    draw_status_message("COPIED");
-}
-
-static void pattern_paste(void) {
-    if (!clipboard_full) return;
-    xram0_write(get_pattern_xram_addr(cur_pattern, 0, 0), pattern_clipboard, PATTERN_SIZE);
-    render_grid();
-    draw_status_message("PASTED");
-}
-
 static void handle_editing(void) {
     if (!edit_mode) return;
 
     if (key_pressed(KEY_BACKSPACE) || key_pressed(KEY_DELETE)) {
-        static const PatternCell empty;
-        write_cell(cur_pattern, cur_row, cur_channel, &empty);
-        render_row(cur_row);
+        block_erase(block_selected());
+        block_clear();
     }
 
     if (key_pressed(KEY_GRAVE)) {
         // Note Off, and it stops the effects
         PatternCell off = {255, current_instrument, 0, 0xF000};
-        write_cell(cur_pattern, cur_row, cur_channel, &off);
-        render_row(cur_row);
+        undo_begin(EDIT_ONCE, 0);
+        edit_cell(cur_pattern, cur_row, cur_channel, &off);
+        block_clear();
         cursor_down();
     }
 }
@@ -276,8 +279,20 @@ static void toggle_song_mode(void) {
 static void ctrl_keys(void) {
     if (key_pressed(KEY_S)) open_dialog(true);
     if (key_pressed(KEY_O)) open_dialog(false);
-    if (key_pressed(KEY_C)) pattern_copy();
-    if (key_pressed(KEY_V)) pattern_paste();
+    if (key_pressed(KEY_C)) block_copy();
+    if (key_pressed(KEY_X) && selecting) {
+        block_copy();
+        block_erase(block_selected());
+        block_clear();
+        draw_status_message("CUT");
+    }
+    if (key_repeat(KEY_V)) block_paste(is_shift_down());
+    if (key_pressed(KEY_A)) block_column();
+    if (key_repeat(KEY_Z)) {
+        if (is_shift_down()) draw_status_message(redo() ? "REDONE" : "NO MORE REDO");
+        else draw_status_message(undo() ? "UNDONE" : "NO MORE UNDO");
+    }
+    if (key_repeat(KEY_Y)) draw_status_message(redo() ? "REDONE" : "NO MORE REDO");
     if (key_pressed(KEY_P)) {
         midi_polyphonic = !midi_polyphonic;
         update_dashboard();
@@ -308,10 +323,18 @@ void player_keys(void) {
         }
     }
 
-    if (key_repeat(KEY_DOWN)) cursor_down();
-    if (key_repeat(KEY_UP)) cur_row = (cur_row - 1) & 31;
-    if (key_repeat(KEY_LEFT) && cur_channel > 0) cur_channel--;
-    if (key_repeat(KEY_RIGHT) && cur_channel < 8) cur_channel++;
+    int8_t rows = !!key_repeat(KEY_DOWN) - !!key_repeat(KEY_UP);
+    int8_t chans = !!key_repeat(KEY_RIGHT) - !!key_repeat(KEY_LEFT);
+    if (rows || chans) {
+        if (is_shift_down()) {
+            block_extend(rows, chans);
+        } else {
+            block_clear();
+            cur_row = (cur_row + rows) & 31; // Round the ends
+            uint8_t ch = cur_channel + chans;
+            if (ch < 9) cur_channel = ch;
+        }
+    }
 
     if (key_pressed(KEY_SPACE)) edit_mode = !edit_mode;
     handle_editing();
@@ -334,11 +357,7 @@ void player_keys(void) {
 
     if (key_pressed(KEY_F6)) {
         is_follow_mode = !is_follow_mode;
-        if (is_follow_mode && seq.is_playing) {
-            // Back to what's playing
-            cur_order_idx = seq.order;
-            cur_pattern = seq.pattern;
-        }
+        if (is_follow_mode) block_clear();
         update_dashboard();
     }
 
@@ -354,8 +373,8 @@ void player_keys(void) {
 
     if (key_repeat(KEY_LEFTBRACE)) modify_volume_effects(-1);
     if (key_repeat(KEY_RIGHTBRACE)) modify_volume_effects(1);
-    if (key_repeat(KEY_SEMICOLON)) modify_effect(false, -1);
-    if (key_repeat(KEY_APOSTROPHE)) modify_effect(false, 1);
+    if (key_repeat(KEY_SEMICOLON)) modify_effect_low(-1);
+    if (key_repeat(KEY_APOSTROPHE)) modify_effect_low(1);
     if (key_repeat(KEY_MINUS)) modify_note(-1);
     if (key_repeat(KEY_EQUAL)) modify_note(1);
 
@@ -424,8 +443,9 @@ void midi_process_note_on(uint8_t chan, uint8_t note, uint8_t velocity) {
         c.note = play_note;
         c.inst = inst;
         c.vol = vol;
-        write_cell(cur_pattern, row, ch, &c);
-        render_row(row);
+        if (seq.is_playing) undo_begin(EDIT_TAKE, seq_pass);
+        else undo_begin(midi_polyphonic ? EDIT_CHORD : EDIT_ONCE, get_pattern_xram_addr(cur_pattern, row, 0));
+        edit_cell(cur_pattern, row, ch, &c);
         // A chord moves on when it's released
         if (!midi_polyphonic && !seq.is_playing) cursor_down();
     }
@@ -450,8 +470,8 @@ void midi_process_note_off(uint8_t chan, uint8_t note) {
             read_cell(cur_pattern, row, ch, &c);
             if (c.note == 0) {
                 PatternCell off = {255, current_instrument, 0, 0xF000};
-                write_cell(cur_pattern, row, ch, &off);
-                render_row(row);
+                undo_begin(EDIT_TAKE, seq_pass);
+                edit_cell(cur_pattern, row, ch, &off);
             }
         }
     } else if (midi_polyphonic) {

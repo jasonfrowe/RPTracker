@@ -5,12 +5,14 @@
 #include <unistd.h>
 #include "song.h"
 #include "constants.h"
+#include "files.h"
 #include "input.h"
 #include "instruments.h"
 #include "opl.h"
 #include "player.h"
 #include "screen.h"
 #include "sequencer.h"
+#include "undo.h"
 
 uint8_t cur_order_idx = 0;
 uint16_t song_length = 1;
@@ -142,6 +144,7 @@ void load_song(const char* filename) {
     }
 
     seq_stop();
+    undo_forget();
     if (version == '4') ok = load_ram(fd, user_bank, sizeof(user_bank));
     else memcpy(user_bank, gm_bank, sizeof(user_bank));
     OPL_ForgetPatches();
@@ -168,25 +171,32 @@ void open_dialog(bool saving) {
     if (saving && strcmp(active_filename, "UNTITLED.RPT") != 0 && strlen(active_filename) < sizeof(dialog_buffer))
         strcpy(dialog_buffer, active_filename);
     dialog_pos = strlen(dialog_buffer);
+    if (!saving) files_open();
     update_dialog();
 }
 
-static char scancode_to_ascii(uint8_t code) {
-    if (code >= KEY_A && code <= KEY_Z) return 'A' + (code - KEY_A);
-    if (code >= KEY_1 && code <= KEY_9) return '1' + (code - KEY_1);
-    if (code == KEY_0) return '0';
-    if (code == KEY_DOT) return '.';
-    if (code == KEY_MINUS) return is_shift_down() ? '_' : '-';
-    return 0;
-}
-
 void dialog_keys(void) {
-    if (key_pressed(KEY_ESC) || (key_pressed(KEY_ENTER) && dialog_pos)) {
+    if (key_pressed(KEY_ESC)) {
+        is_dialog_active = false;
+        if (!is_saving) files_cancel();
+        refresh_all_ui();
+        return;
+    }
+
+    if (!is_saving) {
+        const char* name = files_keys();
+        if (name) {
+            is_dialog_active = false;
+            refresh_all_ui();
+            load_song(name);
+        }
+        return;
+    }
+
+    if (key_pressed(KEY_ENTER) && dialog_pos) {
         is_dialog_active = false;
         refresh_all_ui();
-        if (key(KEY_ESC)) return;
-        if (is_saving) save_song(dialog_buffer);
-        else load_song(dialog_buffer);
+        save_song(dialog_buffer);
         return;
     }
 
@@ -195,13 +205,10 @@ void dialog_keys(void) {
         update_dialog();
     }
 
-    if (is_ctrl_down()) return;
-    for (uint8_t k = KEY_A; k <= KEY_DOT; k++) {
-        char c = scancode_to_ascii(k);
-        if (c && key_pressed(k) && dialog_pos < sizeof(dialog_buffer) - 1) {
-            dialog_buffer[dialog_pos++] = c;
-            dialog_buffer[dialog_pos] = '\0';
-            update_dialog();
-        }
+    char c = typed_character();
+    if (c && dialog_pos < sizeof(dialog_buffer) - 1) {
+        dialog_buffer[dialog_pos++] = c;
+        dialog_buffer[dialog_pos] = '\0';
+        update_dialog();
     }
 }

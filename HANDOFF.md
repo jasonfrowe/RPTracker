@@ -2,7 +2,8 @@
 
 ## State
 - v0.95, on the branch `tune-up`. SDK 0.46. Builds with the installed llvm-mos and with 23.5.0, the newest.
-- `tests/run.py`: 37, all passing in the emulator. The user has listened: "this sounds much better".
+- `tests/run.py`: 51, all passing in the emulator. The user runs it on real hardware: "working great". That was before undo, selections and the file list, which
+  have only been in the emulator.
 - README.md is the manual, CLAUDE.md how it's put together.
 
 ## This tune-up
@@ -25,6 +26,11 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 - Moving the cursor no longer loads the brush's instrument into the channel it comes to: it changed what was playing there.
 - The FPGA build, the gamepad code (nothing used it) and the console messages are gone.
 
+## Undo, selections, file list
+- **Undo and redo** (`undo.c`), **selections**, cut, copy, paste and mix (`block.c`), and a **file list** with folders for Ctrl+O (`files.c`). README.md has the keys.
+- Undo doesn't cover the BPM or instruments (MIDI knobs).
+- Exporting with Record on and Overwrite set used to erase the pattern on the screen.
+
 ## To check by listening
 - **Old songs sound different where they relied on the bugs**: `CHOPPER` has 48 detuned notes, most of which weren't.
 - **Echo's first bounce** is at the volume that's given, as the README says. It was 8 lower.
@@ -32,13 +38,15 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 - **Pause** now silences the notes: they used to hang.
 
 ## To check on hardware
+- The file list on a USB stick: how long a big folder takes to read, and going up from the top folder.
 - That it's as steady as in the emulator, with a USB keyboard and a MIDI one. MIDI was only tested by reading its bytes from a file.
 - Saving to a slow USB stick while playing: a wait of over half a second is skipped, a shorter one is caught up with.
 
 ## Ideas, not started
 - Below a frame: rows fall on 60 Hz frames, so at tempos that 900 doesn't divide by they're up to 16 ms uneven, though never adrift. The VIA's timer could do better, but
   the export, and what plays it, count frames.
-- Undo; copying a channel or a block; editing instruments with the keyboard, not only MIDI; a file list in the load dialog; a web player like the games have.
+- **Next, the user says: editing instruments with the keyboard**, waveforms too, not only MIDI. It should be in undo.
+- A warning before unsaved changes are lost; saving to another file first, then renaming; typing effects; inserting and deleting rows; a web player like the games have.
 
 ## Notes
 - `CMakeUserPresets.json` (the user's, not in Git) still has presets for the FPGA and for the older llvm-mos in `../llvm-mos`. They won't do: use `llvm-mos/Release`.

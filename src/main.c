@@ -1,5 +1,6 @@
 #include <rp6502.h>
 #include <stdlib.h>
+#include "block.h"
 #include "constants.h"
 #include "input.h"
 #include "midi.h"
@@ -24,7 +25,11 @@ static void frame(void)
     if (is_dialog_active) {
         dialog_keys();
     } else {
-        if (key_pressed(KEY_ESC)) player_panic();
+        if (key_pressed(KEY_ESC)) {
+            // Letting go of a selection shouldn't stop the music
+            if (selecting) block_clear();
+            else player_panic();
+        }
         if (is_ctrl_down() && key_pressed(KEY_Q)) {
             player_panic();
             exit(0);

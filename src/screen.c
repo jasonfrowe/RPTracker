@@ -1,7 +1,9 @@
 #include <rp6502.h>
 #include <string.h>
 #include "screen.h"
+#include "block.h"
 #include "constants.h"
+#include "files.h"
 #include "instruments.h"
 #include "player.h"
 #include "sequencer.h"
@@ -96,6 +98,8 @@ static void draw_row(uint8_t row) {
     uint8_t bar = row % 4 == 0 ? HUD_COL_BAR : HUD_COL_BG;
     if (row == cur_row) bar = edit_mode ? HUD_COL_EDIT_BAR : HUD_COL_PLAY_BAR;
     bool head = row == playhead();
+    Block sel = block_selected();
+    bool in_sel = selecting && row >= sel.row0 && row <= sel.row1;
 
     RIA.addr0 = text_addr(0, row + GRID_SCREEN_OFFSET);
     RIA.step0 = 1;
@@ -105,7 +109,7 @@ static void draw_row(uint8_t row) {
 
     for (uint8_t ch = 0; ch < 9; ch++) {
         const PatternCell* cell = &cells[ch];
-        uint8_t bg = bar;
+        uint8_t bg = in_sel && ch >= sel.ch0 && ch <= sel.ch1 ? HUD_COL_SELECTION : bar;
         if (row == cur_row && ch == cur_channel) bg = edit_mode ? HUD_COL_EDIT_CELL : HUD_COL_PLAY_CELL;
 
         char a = '.', b = '.', c = '.';
@@ -254,9 +258,9 @@ static void draw_ui_dashboard(void) {
     // Row 23: Tools & Effects
     draw_string(2, 23, "Pick Ins: F5      Transpose : - / =    Effect Par : ; / '    Tempo      : F7", HUD_COL_CYAN, HUD_COL_BG);
     // Row 24: Transport & Files
-    draw_string(2, 24, "Play    : Enter   Copy/Paste: Ctrl+C/V Save/Load  : Ctrl+S/O", HUD_COL_CYAN, HUD_COL_BG);
+    draw_string(2, 24, "Play    : Enter   Copy/Paste: Ctrl+C/V Save/Load  : Ctrl+S/O Undo/Redo  : ^Z/Y", HUD_COL_CYAN, HUD_COL_BG);
     // Row 25: Mode & Safety
-    draw_string(2, 25, "Record  : Space   Song Mode : F8       Quit       : Ctrl+Q  ", HUD_COL_CYAN, HUD_COL_BG);
+    draw_string(2, 25, "Record  : Space   Song Mode : F8       Quit       : Ctrl+Q   Select     : ^A  ", HUD_COL_CYAN, HUD_COL_BG);
 
     // Highlight the KEYS in White
     for (uint8_t r = 21; r <= 25; r++) {
@@ -361,16 +365,61 @@ static void draw_order(void) {
     }
 }
 
+#define DIALOG_X 20
+#define DIALOG_Y 10
+#define DIALOG_WIDTH 36
+
+// A line of it: text in a field between the sides
+static void draw_dialog_line(uint8_t y, const char* text, uint8_t fg, uint8_t bg) {
+    at(text_addr(DIALOG_X, y), 1);
+    put('|', HUD_COL_WHITE, HUD_COL_BLUE);
+    put(' ', HUD_COL_WHITE, HUD_COL_BLUE);
+    for (uint8_t i = 0; i < DIALOG_WIDTH - 4; i++) put(*text ? *text++ : ' ', fg, bg);
+    put(' ', HUD_COL_WHITE, HUD_COL_BLUE);
+    put('|', HUD_COL_WHITE, HUD_COL_BLUE);
+}
+
+static void draw_save_dialog(void) {
+    static const char edge[] = "+----------------------------------+";
+    draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 1, "SAVE AS (8.3 FORMAT):", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 2, dialog_buffer, HUD_COL_YELLOW, HUD_COL_BG);
+    draw_dialog_line(DIALOG_Y + 3, "[ENTER] CONFIRM    [ESC] CANCEL", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(DIALOG_X, DIALOG_Y + 4, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+}
+
+static void draw_load_dialog(void) {
+    static const char edge[] = "+----------------------------------+";
+    draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+    // The end of a long path says more than its beginning
+    size_t length = strlen(files_path);
+    draw_dialog_line(DIALOG_Y + 1, files_path + (length > DIALOG_WIDTH - 4 ? length - (DIALOG_WIDTH - 4) : 0), HUD_COL_WHITE, HUD_COL_BLUE);
+    for (uint8_t i = 0; i < FILES_SHOWN; i++) {
+        uint8_t n = files_top + i;
+        char line[DIALOG_WIDTH - 3];
+        line[0] = '\0';
+        uint8_t fg = HUD_COL_WHITE;
+        if (n < files_count) {
+            strncpy(line, files_name(n), sizeof(line) - 2);
+            line[sizeof(line) - 2] = '\0';
+            if (files_is_folder(n)) {
+                strcat(line, "/");
+                fg = HUD_COL_CYAN;
+            }
+        } else if (i == 0) {
+            strcpy(line, "NO SONGS HERE");
+        }
+        bool here = n < files_count && n == files_at;
+        draw_dialog_line(DIALOG_Y + 2 + i, line, here ? HUD_COL_YELLOW : fg, here ? HUD_COL_PLAY_CELL : HUD_COL_BG);
+    }
+    draw_dialog_line(DIALOG_Y + 2 + FILES_SHOWN, files_typed[0] ? files_typed : "[ENTER] LOAD  [ESC] CANCEL",
+                     files_typed[0] ? HUD_COL_YELLOW : HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(DIALOG_X, DIALOG_Y + 3 + FILES_SHOWN, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+}
+
 static void draw_dialog(void) {
-    const uint8_t x = 20, y = 10;
-    draw_string(x, y,     "+----------------------------------+", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(x, y + 1, is_saving ? "| SAVE AS (8.3 FORMAT):            |"
-                                    : "| LOAD FILE (8.3 FORMAT):          |", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(x, y + 2, "|                                  |", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(x, y + 3, "| [ENTER] CONFIRM    [ESC] CANCEL  |", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(x, y + 4, "+----------------------------------+", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(x + 2, y + 2, "                    ", HUD_COL_WHITE, HUD_COL_BG);
-    draw_string(x + 2, y + 2, dialog_buffer, HUD_COL_YELLOW, HUD_COL_BG);
+    if (is_saving) draw_save_dialog();
+    else draw_load_dialog();
 }
 
 static uint8_t meter_shown[9]; // Blocks, and one
@@ -446,12 +495,25 @@ static void sync(void) {
     static uint8_t row, channel, pattern, order, head, seq_order;
     static bool edit, effects, playing;
 
-    if (seq.is_playing && is_follow_mode) {
+    static bool following, selected;
+    static Block shown;
+
+    bool follow = seq.is_playing && is_follow_mode && !selecting;
+    if (follow) {
         cur_row = seq.row;
-        if (is_song_mode && (seq.order != seq_order || !playing)) {
+        if (is_song_mode && (seq.order != seq_order || !following)) {
             cur_order_idx = seq.order;
             cur_pattern = seq.pattern;
         }
+    }
+    following = follow;
+
+    Block sel = block_selected();
+    if (selecting != selected || (selecting && memcmp(&sel, &shown, sizeof(sel)) != 0)) {
+        for (uint8_t i = 0; i < 32; i++)
+            if ((selected && i >= shown.row0 && i <= shown.row1) || (selecting && i >= sel.row0 && i <= sel.row1)) render_row(i);
+        selected = selecting;
+        shown = sel;
     }
 
     if (cur_pattern != pattern || effect_view_mode != effects) {

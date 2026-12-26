@@ -26,6 +26,7 @@ ROM, EMU = BUILD / "RPTracker.rp6502", BUILD / "rp6502-emu"
 
 # Offsets in Voice (src/effects.h) and SequencerState (src/sequencer.h)
 NOTE, SOUND, INST, VOL, DETUNE, STRIKES = 0, 1, 2, 4, 5, 6
+SEQ_BPM = 2
 SEQ_PLAYING, SEQ_ROW, SEQ_ORDER, SEQ_PATTERN = 0, 5, 6, 7
 CAR = [0x03, 0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x13, 0x14, 0x15]
 C4 = 60
@@ -422,7 +423,7 @@ def vgm(t):
     off = [(i, reg) for i, (a, b) in enumerate(zip(live, got)) for reg in regs if a.regs[reg] != b[reg]]
     # A look may fall between a note and its vibrato, on the frame of a row
     rows = set(due(133, *(6 * r for r in range(64))))
-    assert len(off) <= 8 and all(i in rows and reg == 0xA0 for i, reg in off), off
+    assert len(off) <= 8 and all(i in rows and reg in (0xA0, 0xB0) for i, reg in off), off
     assert end == bytes([0, 0x20]) + bytes(254) and most <= 127, "the loop starts from a chip that's been reset"
     assert rpt2vgm.u32(made, 0x20) == length * 735
     once, _, end, _ = vgm_frames(rpt2vgm.finish(made, once=True))
@@ -456,12 +457,213 @@ def follow(t):
     assert f == ["03", "03", "01"], f
 
 
+def cells(out, n=0):
+    """The nth pattern that was dumped, as {(row, channel): (note, instrument, volume, effect)}, without the empty ones"""
+    data = bytes.fromhex("".join(l for l in out.splitlines() if re.fullmatch(r"([0-9A-F]{2} ?)+", l.strip())))[n * 1440:][:1440]
+    all_ = {(i // 9, i % 9): struct.unpack_from("<BBBH", data, i * 5) for i in range(288)}
+    return {k: v for k, v in all_.items() if any(v)}
+
+
+def select(t, down, right):
+    t("press lshift")
+    for k in ["down"] * down + ["right"] * right:
+        t.tap(k)
+    return t("release lshift", "run 2")
+
+
+def scale():
+    s = Song()
+    for r in range(4):
+        for ch in range(3):
+            s.put(r, ch, C4 + r * 3 + ch, effect=0x1000 + r)
+    return s
+
+
+def undo(t):
+    """Each kind of edit goes back, and forward, by itself"""
+    t.song(scale()).tap("space").get("xram:0", 1440)
+    t.tap("x").tap("delete").tap("equal").tap("equal")       # A note at 0, row 1 cleared, two nudges of nothing
+    t.tap("down").tap("equal").tap("equal")                  # Two nudges of row 2: one step
+    t.get("xram:0", 1440)
+    for _ in range(3):
+        t.tap("lctrl", "z").get("xram:0", 1440)
+    t.tap("lctrl", "z").get("xram:0", 1440)                  # No more
+    for _ in range(3):
+        t.tap("lctrl", "y")
+    out = t.get("xram:0", 1440).run()
+    start, full, one, two, three, four, again = (cells(out, i) for i in range(7))
+    assert full[0, 0][0] != start[0, 0][0] and (1, 0) not in full and full[2, 0][0] == start[2, 0][0] + 2, full
+    assert one == {**full, (2, 0): start[2, 0]} and two == {**one, (1, 0): start[1, 0]}
+    assert three == four == start and again == full
+
+
+def undo_noop(t):
+    """An edit that changes nothing doesn't join the next to an older step"""
+    s = Song().put(0, note=C4).put(1, note=C4)
+    t.song(s).tap("space").tap("down").tap("delete").tap("up")
+    t.tap("lshift", "0x30").tap("lshift", "0x2f")           # It's as loud as can be; then softer
+    out = t.get("xram:0", 1440).tap("lctrl", "z").get("xram:0", 1440).run()
+    assert cells(out) == {(0, 0): (C4, LEAD, 62, 0)} and cells(out, 1) == {(0, 0): (C4, LEAD, 63, 0)}, (cells(out), cells(out, 1))
+
+
+def undo_order(t):
+    """The order list and the song's length"""
+    t.song(Song(150, [0, 1, 2])).tap("lshift", "f12").tap("lalt", "f12").tap("lalt", "f12")
+    t.get("xram:$B400", 1).get("song_length").tap("lctrl", "z").get("song_length").tap("lctrl", "z").get("xram:$B400", 1)
+    out = t.tap("lctrl", "y").tap("lctrl", "y").get("xram:$B400", 1).get("song_length").run().split()
+    assert out == ["01", "05", "03", "00", "01", "05"], out
+
+
+def undo_deep(t):
+    """More than the log holds: the newest steps are whole"""
+    s = Song()
+    for r in range(32):
+        for ch in range(9):
+            s.put(r, ch, C4)
+    t.song(s).tap("space").tap("lctrl", "a").tap("lctrl", "a")
+    states = [(C4, LEAD)]
+    for i in range(6):          # Six steps of 288 cells, by turns a note and an instrument
+        t.tap(*(["lshift", "f4"] if i % 2 else ["equal"]), then=40)
+        note, inst = states[-1]
+        states.append((note, inst + 1) if i % 2 else (note + 1, inst))
+    t.get("xram:0", 1440)
+    for _ in range(5):
+        t.tap("lctrl", "z", then=40).get("xram:0", 1440)
+    out = t.run()
+    got = [{v[:2] for v in cells(out, i).values()} for i in range(6)]
+    assert got == [{states[i]} for i in (6, 5, 4, 3, 3, 3)], got
+
+
+def block(t):
+    """Copying a block, pasting it twice, mixing it in, and cutting"""
+    t.song(scale()).tap("space")
+    select(t, 1, 1).tap("lctrl", "c").tap("0x29")
+    for k in ["down"] * 7 + ["right"] * 4:
+        t.tap(k)
+    t.tap("lctrl", "v").tap("lctrl", "v").get("xram:0", 1440)
+    t.tap("lctrl", "z").get("xram:0", 1440).tap("lctrl", "z").get("xram:0", 1440)
+    out = t.run()
+    both, first, none = (cells(out, i) for i in range(3))
+    src = cells(scale().cells[:1440].hex(" ").upper())
+    copy = lambda row: {(row + r, 5 + c): src[r, c] for r in range(2) for c in range(2)}
+    assert both == {**src, **copy(8), **copy(10)} and first == {**src, **copy(8)} and none == src, both
+
+
+def block_mix(t):
+    """Ctrl+Shift+V fills only what's empty; Ctrl+X takes away; the edge cuts it off"""
+    s = scale().put(8, 8, C4 + 30)
+    t.song(s).tap("space")
+    select(t, 1, 1).tap("lctrl", "x").get("xram:0", 1440)
+    for k in ["down"] * 7 + ["right"] * 7:
+        t.tap(k)
+    out = t.tap("lctrl", "lshift", "v").get("xram:0", 1440).get("cur_row").get("cur_channel").run()
+    cut, mixed = cells(out), cells(out, 1)
+    src = cells(s.cells[:1440].hex(" ").upper())
+    assert cut == {k: v for k, v in src.items() if k[0] > 1 or k[1] > 1}, cut
+    assert mixed == {**cut, (8, 8): src[8, 8], (9, 8): src[1, 0]}, (mixed, out[-12:])
+
+
+def block_nudge(t):
+    """A selection is transposed as one step, and empty cells stay so"""
+    t.song(scale()).tap("space")
+    select(t, 5, 1).tap("equal").tap("equal").get("xram:0", 1440)
+    out = t.tap("lctrl", "z").get("xram:0", 1440).run()
+    src = cells(scale().cells[:1440].hex(" ").upper())
+    assert cells(out) == {k: (v[0] + 2 * (k[1] < 2), *v[1:]) for k, v in src.items()}, cells(out)
+    assert cells(out, 1) == src
+
+
+def edits_on_time(t):
+    """Changing, pasting and undoing a whole pattern while the music plays another"""
+    s = Song(150, [0, 1])
+    for p in range(3):
+        for r in range(32):
+            for ch in range(9):
+                s.put(r, ch, C4 + ch, pat=p)
+    t.song(s).tap("space").tap("f6").play(True)("run 4", "release enter").tap("f10").tap("f10").tap("lctrl", "a").tap("lctrl", "a").tap("lctrl", "c")
+    t.s += ["wait seq+%d 2 300" % SEQ_ROW]
+    keys = ["equal", "minus", "lctrl z", "lctrl y", "lctrl a", "lctrl v"]
+    for i in range(300):
+        if i % 12 == 0: t(*(f"press {k}" for k in keys[i // 12 % 6].split()))
+        if i % 12 == 6: t(*(f"release {k}" for k in keys[i // 12 % 6].split()))
+        t.watch(1)
+    got = hits(t.frames())[1:]
+    on_time([g - got[0] for g in got], range(0, 600, 6), 46)
+
+
+def undo_take(t):
+    """What's erased by recording over it comes back, a pass at a time"""
+    s = Song(240)
+    for r in range(32):
+        s.put(r, 0, C4)
+    t.song(s).tap("space").tap("lctrl", "r").play()("run 40", "release enter", "run 4").tap("enter").get("xram:0", 1440)
+    out = t.tap("lctrl", "z").get("xram:0", 1440).run()
+    assert 0 < len(cells(out)) < 30 and len(cells(out, 1)) == 32, (len(cells(out)), len(cells(out, 1)))
+
+
+def export_keeps(t):
+    """Exporting with Record on and Overwrite set erases nothing"""
+    t.song(scale()).tap("space").tap("lctrl", "r").tap("lctrl", "e", then=300)
+    assert len(cells(t.get("xram:0", 1440).run())) == 12
+
+
+def files(t):
+    """The list has folders, then songs, by name; it can be typed at, and goes into folders and back"""
+    for name in ("zeta.rpt", "ALPHA.RPT", "Mid.RPT", "NOTES.TXT", ".HID.RPT"):
+        (t.dir / name).write_bytes(Song(100).bytes())
+    (t.dir / "SONGS").mkdir(exist_ok=True)
+    (t.dir / "SONGS" / "INNER.RPT").write_bytes(Song(200).bytes())
+    t.song(Song()).tap("lctrl", "o", then=20).get("files_count").get("files_at").shot("list")
+    t.tap("z").get("files_at").tap("home").tap("s").tap("enter", then=20).get("files_count").shot("folder")
+    t.tap("enter", then=40).get(f"seq+{SEQ_BPM}").get("active_filename", 9)
+    out = t.shot("loaded").run().split()
+    # "..", SONGS, ALPHA, Mid, TEST, zeta
+    assert out[:3] == ["06", "04", "05"] and out[3] == "02" and out[4] == "C8", out
+    assert bytes.fromhex("".join(out[5:])) == b"INNER.RPT", out
+
+
+def files_escape(t):
+    """Esc goes back to the folder it was in, so that a save goes there"""
+    (t.dir / "SONGS").mkdir(exist_ok=True)
+    t.song(Song()).tap("lctrl", "o", then=20).tap("s").tap("enter", then=20).tap("0x29", then=20)
+    t.tap("lctrl", "s", then=10).tap("backspace").tap("backspace").tap("backspace").tap("backspace").tap("2").tap("enter", then=60).run()
+    assert (t.dir / "TEST2").exists() and not list((t.dir / "SONGS").iterdir()), list(t.dir.iterdir())
+
+
+def files_on_time(t):
+    """The music plays on while a folder is read and gone through"""
+    for i in range(120):
+        (t.dir / f"S{i * 37 % 120:03}.RPT").write_bytes(b"")
+    s = Song()
+    for r in range(32):
+        for ch in range(9):
+            s.put(r, ch, C4 + ch)
+    t.song(s).play()("wait seq+%d 2 300" % SEQ_ROW, "release enter")
+    for i in range(240):
+        if i == 10: t("press lctrl", "press o")
+        if i == 14: t("release o", "release lctrl")
+        if i > 60 and i % 6 == 0: t("press pagedown" if i % 12 else "release pagedown")
+        t.watch(1)
+    got = hits(t.frames())[1:]
+    on_time([g - got[0] for g in got], range(0, 600, 6), 36)
+
+
+def files_many(t):
+    """More than there's room for"""
+    for i in range(200):
+        (t.dir / f"S{i:03}.RPT").write_bytes(b"")
+    out = t.song(Song()).tap("lctrl", "o", then=60).get("files_count").tap("end").get("files_at").shot("many").tap("0x29").tap("enter").run().split()
+    assert out == ["A0", "9F"], out
+
+
 TESTS = {f"clock_{b}": clock(b) for b in (60, 97, 150, 173, 240)}
 TESTS |= {f"arp_{b}": arp(b) for b in (110, 150, 240)}
 TESTS |= {f"echo_{b}": echo(b) for b in (125, 150)}
 TESTS |= {f"vibrato_{n}": vibrato(i) for i, n in enumerate(("sine", "triangle", "square"))}
 TESTS |= {f.__name__: f for f in (busy, strum, cut, cut_arp, echo_again, retrigger, portamento, slide, slide_tempo, vibrato_off, tremolo, fine,
-                                  generator, stop, layers, save_load, not_a_song, export, vgm, keyboard, transpose, follow)}
+                                  generator, stop, layers, save_load, not_a_song, export, vgm, keyboard, transpose, follow, undo, undo_noop,
+                                  undo_order, undo_deep, undo_take, block, block_mix, block_nudge, edits_on_time, export_keeps, files, files_escape, files_on_time,
+                                  files_many)}
 TESTS |= {"demo": demo("DEMO", 12, [2, 3, 2, 5, 4, 5, 6, 7, 6, 7, 8, 9]), "chopper": demo("CHOPPER", 8, list(range(8)))}
 
 

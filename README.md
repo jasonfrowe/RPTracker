@@ -29,7 +29,7 @@ These keys adjust the settings used when recording **new** notes.
     *   *ON (Green):* Grid follows the playhead.
     *   *OFF (Red):* Grid stays put while music plays in the background. In Song Mode another pattern can be edited meanwhile; the slot that's playing is green in the sequence.
 *   **F7 / SHIFT + F7**: **Increase / Decrease BPM.** Hold to repeat. Adjusts the song tempo (60-240 BPM, default 150). Display updates in real-time on the dashboard.
-*   **ESC**: **Emergency Panic.** Immediate silence on all channels.
+*   **ESC**: **Emergency Panic.** Immediate silence on all channels. With a selection, it only clears that.
 
 ### 4. Editing & Grid Commands
 *   **Spacebar**: Toggle **Record Mode** (ON/OFF).
@@ -38,7 +38,8 @@ These keys adjust the settings used when recording **new** notes.
 *   **Ctrl + R**: Toggle **Append / Overwrite** recording method.
     *   *APP (Cyan REC HUD):* Append / Overdub Mode. Keeps existing notes, recording new hits on top. Ideal for layering loops.
     *   *OVR (Magenta REC HUD):* Tape-style Overwrite Mode. Erases existing note data on the active channel(s) as the playhead advances, replacing it with your live play.
-*   **Backspace / Delete**: Clear the current cell (wipes Note, Ins, Vol, and Effect).
+*   **Ctrl + Z**: **Undo**, and **Ctrl + Y** (or Ctrl + SHIFT + Z): **Redo.** Hold to repeat. They cover notes, effects, blocks, the sequence and the song's length, but not the BPM or instruments changed with MIDI knobs. A held key is one step, and so is a chord, or what's recorded in one pass of a pattern. The last 1024 changed cells are kept: three whole patterns, or hundreds of small edits. Loading a song forgets them.
+*   **Backspace / Delete**: Clear the current cell (wipes Note, Ins, Vol, and Effect), or the selection.
 *   **Grave ( ` )**: Insert **Note Off** (`===`) and **Kill Effect** (`F000`).
 *   **- / =**: **Transpose** the note in the current cell by **1 semitone**.
 *   **SHIFT + - / =**: **Transpose** the current cell by **12 semitones (1 Octave)**.
@@ -52,11 +53,16 @@ These keys adjust the settings used when recording **new** notes.
 *   **SHIFT + F11 / F12**: Change the **Pattern ID** assigned to the current Sequence Slot.
 *   **ALT + F11 / F12**: Decrease / Increase total **Song Length**.
 
-### 6. Clipboard & Files
-*   **Ctrl + C**: **Copy** the current 32-row pattern to the internal RAM clipboard.
-*   **Ctrl + V**: **Paste** the clipboard into the current pattern (overwrites existing data).
+### 6. Selections, Clipboard & Files
+*   **SHIFT + Arrow Keys**: **Select** a block of rows and channels. The grid stops following the music while there's a selection. Moving without SHIFT, or ESC, clears it.
+*   **Ctrl + A**: Select the whole channel; again, the whole pattern.
+*   With a selection, transposing, SHIFT + F3 / F4, SHIFT + [ / ] and the effect keys change all of it, and leave its empty cells empty.
+*   **Ctrl + C**: **Copy** the selection, or the whole pattern if there's none.
+*   **Ctrl + X**: **Cut** the selection.
+*   **Ctrl + V**: **Paste** at the cursor, over what's there. The cursor moves on past it, so that pressing it again repeats the block. Whole channels go to the top row, and whole rows to channel 0. What doesn't fit is left out.
+*   **Ctrl + SHIFT + V**: **Mix.** Pastes only into cells with no note or effect.
 *   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v4) file. The music plays on.
-*   **Ctrl + O**: **Load Song.** Opens a dialog to load an `.RPT` file from USB (v2 to v4; `tools/convert_rpt12.py` converts v1).
+*   **Ctrl + O**: **Load Song.** Lists the `.RPT` files and folders on the USB drive. Arrows, Page Up / Down, Home and End move; typing jumps to a name; ENTER loads a song or opens a folder; Backspace goes up a folder; ESC cancels. Up to 160 are listed. Songs are saved in the folder that was last loaded from. (v2 to v4; `tools/convert_rpt12.py` converts v1).
 *   **Ctrl + E**: **Export** the whole song beside it as a looping `.VGM` (YM3812), which VGM players and games can play. Up to 10 minutes.
 
 ### 7. VGM Files on a PC or Mac

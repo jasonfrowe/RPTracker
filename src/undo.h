@@ -1,0 +1,29 @@
+#ifndef UNDO_H
+#define UNDO_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "screen.h"
+
+// Everything that changes a song goes through here, except loading one: undo_begin(), then the edits.
+// The same kind at the same place carries on with the last step, so a held key or a chord is one.
+typedef enum {
+    EDIT_ONCE,       // Always a step of its own
+    EDIT_VOLUME, EDIT_INSTRUMENT, EDIT_EFFECT, EDIT_NOTE, EDIT_ORDER, EDIT_LENGTH,
+    EDIT_CHORD,      // A row, while it's stopped
+    EDIT_TAKE        // What's recorded in one pass of a pattern
+} EditKind;
+
+void undo_begin(EditKind kind, uint16_t place);
+void edit_cell(uint8_t pat, uint8_t row, uint8_t chan, const PatternCell* cell);
+void edit_order(uint8_t slot, uint8_t pattern);
+void edit_length(uint8_t length);
+
+bool undo(void);
+bool redo(void);
+void undo_forget(void);      // Another song
+
+// Set around many edits that let the music play between them: the sequencer erases nothing meanwhile
+extern bool edit_busy;
+
+#endif // UNDO_H

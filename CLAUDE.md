@@ -27,16 +27,18 @@ HANDOFF.md has the current state: keep it up to date. README.md is the manual, a
 ## How it fits together
 - `main.c` the loop. `sequencer.c` the clock, rows and pages. `effects.c` voices and effects. `opl.c` the chip, with a shadow of its registers.
   `player.c` keys, editing, MIDI's meaning; `midi.c` its bytes. `song.c` files and the dialog. `export.c` Ctrl+E. `screen.c` the picture.
+  `undo.c` every edit. `block.c` the selection and clipboard. `files.c` the load dialog's list.
 - `seq.row/order/pattern` is what plays; `cur_row/cur_order_idx/cur_pattern` is what's on the screen. They're the same only when following.
 - `fx_row()` takes a cell, `arm()` starts a command, `fx_tick()` runs all of a channel's. A command starts again if there's a note with it or it isn't what
   the last row had. `Voice.note` is what effects start from, `sound` what's heard, `vol` 8.8: tremolo and vibrato are added on the way out, never stored.
 - Notes always play from `user_bank`, the song's own copy. After changing it call `OPL_ForgetPatches()`, or a channel keeps the old one.
 - A key or MIDI note that's held owns its channel (`player_is_live`): rows leave it alone.
+- **Every edit goes through `undo.c`**: `undo_begin()`, then `edit_cell()`, `edit_order()` or `edit_length()`, never `write_cell()`. A long one sets `edit_busy` and polls.
 - Pitches are a note and 1/32 semitones. Volumes are 0-63.
 
 ## Memory
-- XRAM: patterns at 0 (32 × 1440), order list $B400, text $C000, export buffer $F850, OPL2 $FE00 (must start a page), keyboard $FFA0.
-- About 19 KB of RAM is free. `-Oz`, but `-O2` for what plays and draws. CMake's own `-O3` is 46 KB too big.
+- XRAM: patterns at 0 (32 × 1440), order list $B400, file names $B500, text $C000, export buffer $F850, OPL2 $FE00 (must start a page), keyboard $FFA0.
+- About 5 KB of RAM is free: the undo log has 7 KB, the clipboard 1.4 KB. `-Oz`, but `-O2` for what plays and draws. CMake's own `-O3` is 46 KB too big.
 
 ## Files
 - RPT4: `Header` in `song.c`, 256 patches × 11, patterns, order list (256). RPT3 has no patches, RPT2 no BPM. **`DEMO` and `CHOPPER` are RPT2s with only 32767

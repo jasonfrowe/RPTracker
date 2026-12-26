@@ -19,6 +19,8 @@ extern uint8_t prev_keystates[KEYBOARD_BYTES];
 bool key_pressed(uint8_t k); // Just now
 bool key_repeat(uint8_t k);  // Just now, or again as it's held
 
+char typed_character(void);  // Of a file's name, or 0
+
 // Once per frame
 void handle_input(void);
 

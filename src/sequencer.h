@@ -20,6 +20,7 @@ typedef struct {
 } SequencerState;
 
 extern SequencerState seq;
+extern uint8_t seq_pass;      // Counts the patterns that have begun, to tell takes apart
 
 void set_bpm(uint8_t bpm);
 
