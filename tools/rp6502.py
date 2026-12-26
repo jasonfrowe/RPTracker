@@ -7,10 +7,15 @@
 
 # RP6502-RIA Developer tool
 
+# Keep this file working on Python 3.9 for macOS.
+
+import io
 import os
 import re
 import time
 import binascii
+import codecs
+import collections
 import argparse
 import configparser
 import platform
@@ -20,9 +25,10 @@ import ctypes
 import json
 import glob
 import shlex
-import shutil
 import socket
+import struct
 import subprocess
+import concurrent.futures
 from typing import Union
 
 # POSIX
@@ -201,19 +207,20 @@ class SerialDevice:
             ):
                 raise OSError("kernel32.WriteFile failed")
 
-    def read(self, size: int = 1) -> bytes:
-        """Read up to size bytes from the serial port."""
+    def read(self, size: int = 1, timeout: float = RESPONSE_TIMEOUT) -> bytes:
+        """Read up to size bytes; gives up after `timeout` of silence. On
+        Windows the port's own timeout, a millisecond, is the only one."""
         if self._is_posix:
-            return self._read_posix(size)
+            return self._read_posix(size, timeout)
         else:
             return self._read_windows(size)
 
-    def _read_posix(self, size: int) -> bytes:
+    def _read_posix(self, size: int, timeout: float) -> bytes:
         """Read with timeout on POSIX systems."""
         start = time.monotonic()
         data = b""
         while len(data) < size:
-            if time.monotonic() - start > RESPONSE_TIMEOUT:
+            if time.monotonic() - start > timeout:
                 break
             try:
                 chunk = os.read(self._fd, size - len(data))
@@ -469,10 +476,18 @@ class TelnetDevice:
             self._sock.setblocking(False)
             self.read_until(b":")
             self.write(self._key.encode("ascii") + b"\r\n")
-            self.read_until(b"\n")  # passkey echo
-            response = self.read_until(b"\n").decode("ascii", errors="replace").strip()
-            if response.startswith("?"):
-                raise RuntimeError(response)
+            # The passkey comes back as asterisks, then "Connected" on a line
+            # of its own. A wrong passkey gets "?Access denied" and the
+            # connection is closed, so silence and a close both end the wait.
+            reply = b""
+            while not reply.endswith(b"Connected\r\n"):
+                chunk = self.read(1)
+                if not chunk:
+                    lines = reply.decode("ascii", errors="replace").splitlines()
+                    denied = [l.strip() for l in lines if l.strip().startswith("?")]
+                    raise RuntimeError(denied[0] if denied else
+                                       f"No telnet login response from {self._host}")
+                reply += chunk
         except Exception:
             self._sock.close()
             self._sock = None
@@ -484,9 +499,9 @@ class TelnetDevice:
         """Write data, escaping IAC (0xFF) per telnet spec."""
         self._send_raw(data.replace(b"\xff", b"\xff\xff"))
 
-    def read(self, size: int = 1) -> bytes:
-        """Read up to `size` bytes; times out after RESPONSE_TIMEOUT of silence."""
-        deadline = time.monotonic() + RESPONSE_TIMEOUT
+    def read(self, size: int = 1, timeout: float = RESPONSE_TIMEOUT) -> bytes:
+        """Read up to `size` bytes; gives up after `timeout` of silence."""
+        deadline = time.monotonic() + timeout
         while len(self._read_buf) < size:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -498,7 +513,7 @@ class TelnetDevice:
                 if not chunk:
                     break  # peer closed
                 self._read_buf += self._strip_iac(chunk)
-                deadline = time.monotonic() + RESPONSE_TIMEOUT
+                deadline = time.monotonic() + timeout
             except BlockingIOError:
                 ready, _, _ = select.select([self._sock], [], [], remaining)
                 if not ready:
@@ -584,15 +599,7 @@ class Console:
         return self._code_page
 
     def quote(self, s: str) -> str:
-        """Quote a name/arg for the monitor parser (LOAD/UPLOAD/CD).
-
-        The monitor stores the decoded bytes verbatim as an OEM code-page
-        filename (FatFs FF_LFN_UNICODE=0), so encode to the device code page,
-        not UTF-8; the parser decodes \\NNN octal, so non-printable and high
-        bytes ride as octal to keep the wire ASCII-clean. Pure-ASCII strings
-        encode the same under every code page, so skip the `set cp` round-trip.
-        Characters absent from the code page become '?'.
-        """
+        """Quote a name/arg for the monitor parser (LOAD/UPLOAD/CD)."""
         encoding = "ascii" if s.isascii() else self.code_page()
         try:
             raw = s.encode(encoding, "replace")
@@ -620,42 +627,52 @@ class Console:
 
     def term_posix(self, cp: str):
         """POSIX terminal emulator for Linux, BSD, MacOS, etc."""
-        tty.setraw(sys.stdin.fileno())
-        ctrl_a_pressed = False
-        while True:
-            ready, _, _ = select.select([sys.stdin, self.serial], [], [], None)
-            if sys.stdin in ready:
-                char = os.read(sys.stdin.fileno(), 1).decode("utf-8", errors="ignore")
-                if char == "\x01":  # CTRL-A
-                    ctrl_a_pressed = True
-                    self.serial.write(char.encode(cp))
-                elif ctrl_a_pressed and char.lower() in "bf":
-                    self.send_break()  # eats prompt
-                    sys.stdout.write("\r\n]")  # fake prompt
-                    ctrl_a_pressed = False
-                elif ctrl_a_pressed and char.lower() in "xq":
-                    sys.stdout.write("\r\n")
-                    if sys.stdin.isatty():
-                        os.system("stty sane")
-                    break
-                else:
-                    ctrl_a_pressed = False
-                    self.serial.write(char.encode(cp))
-            if self.serial in ready:
-                data = self.serial.read(1)
-                if len(data) > 0:
-                    try:
-                        sys.stdout.write(data.decode(cp))
-                    except UnicodeDecodeError:
-                        sys.stdout.write(f"\\x{data[0]:02x}")
-                    sys.stdout.flush()
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd) if sys.stdin.isatty() else None
+        if saved:
+            tty.setraw(fd)
+        # A keystroke arrives a byte at a time and only a whole character can
+        # be spelled in the device code page.
+        decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+        try:
+            ctrl_a_pressed = False
+            while True:
+                ready, _, _ = select.select([sys.stdin, self.serial], [], [], None)
+                if sys.stdin in ready:
+                    char = decoder.decode(os.read(fd, 1))
+                    if not char:
+                        continue  # a character still arriving
+                    if char == "\x01":  # CTRL-A
+                        ctrl_a_pressed = True
+                        self.serial.write(char.encode(cp, "replace"))
+                    elif ctrl_a_pressed and char.lower() in "bf":
+                        self.send_break()  # eats prompt
+                        sys.stdout.write("\r\n]")  # fake prompt
+                        ctrl_a_pressed = False
+                    elif ctrl_a_pressed and char.lower() in "xq":
+                        sys.stdout.write("\r\n")
+                        break
+                    else:
+                        ctrl_a_pressed = False
+                        self.serial.write(char.encode(cp, "replace"))
+                if self.serial in ready:
+                    data = self.serial.read(1)
+                    if len(data) > 0:
+                        try:
+                            sys.stdout.write(data.decode(cp))
+                        except UnicodeDecodeError:
+                            sys.stdout.write(f"\\x{data[0]:02x}")
+                        sys.stdout.flush()
+        finally:
+            if saved:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
     def term_windows(self, cp):
         """Windows terminal emulator using Console API"""
         ctrl_a_pressed = False
         while True:
             try:
-                data = self.serial.read(1)
+                data = self.serial.read(1, timeout=0.001)
                 if len(data) > 0:
                     try:
                         sys.stdout.write(data.decode(cp))
@@ -667,7 +684,7 @@ class Console:
                     if key_in:
                         if key_in == "\x01":  # CTRL-A
                             ctrl_a_pressed = True
-                            self.serial.write(key_in.encode(cp))
+                            self.serial.write(key_in.encode(cp, "replace"))
                         elif ctrl_a_pressed and key_in.lower() in "bf":
                             self.send_break()  # eats prompt
                             sys.stdout.write("\r\n]")  # fake prompt
@@ -677,7 +694,7 @@ class Console:
                             break
                         else:
                             ctrl_a_pressed = False
-                            self.serial.write(key_in.encode(cp))
+                            self.serial.write(key_in.encode(cp, "replace"))
                     else:
                         time.sleep(0.001)
             except KeyboardInterrupt:
@@ -820,14 +837,16 @@ class Console:
     def send_break(self):
         """Stop the 6502 and return to monitor."""
         # Try twice in case RIA is writing
+        # What arrives first can be the tail of an escape sequence the
+        # program was sending, so it is not the start of a line.
         try:
             self.serial.flush_read_bufs()
             self.serial.send_break()
-            self.wait_for_prompt("]")
+            self.wait_for_prompt("]", at_line_start=False)
         except TimeoutError:
             self.serial.flush_read_bufs()
             self.serial.send_break()
-            self.wait_for_prompt("]")
+            self.wait_for_prompt("]", at_line_start=False)
 
     def command(self, cmd: str, timeout: float = RESPONSE_TIMEOUT):
         """Send one command and wait for next monitor prompt."""
@@ -880,11 +899,11 @@ class Console:
             addr += len(data)
             addr, data = rom.next_rom_data(addr)
 
-    def wait_for_prompt(self, prompt: str, timeout: float = RESPONSE_TIMEOUT):
+    def wait_for_prompt(self, prompt: str, timeout: float = RESPONSE_TIMEOUT,
+                        at_line_start: bool = True):
         """Wait for a specific prompt from the device."""
         prompt_bytes = bytes(prompt, "ascii")
         start = time.monotonic()
-        at_line_start = True
         while True:
             if len(prompt) == 1:
                 data = self.serial.read(1)
@@ -921,16 +940,21 @@ class ROM:
             raise ValueError(f"Invalid hex address: {s!r}")
         return int(s, 0)
 
-    def __init__(self):
+    def __init__(self, replace=()):
         """Sparse array of virtual ROM with optional named assets."""
         self.data = {}
         self.alloc = {}
         self.assets = []  # list of (name, bytes)
+        self.replace = set(replace)
 
     def add_asset(self, name: str, data: bytes):
         """Append a named asset to the ROM."""
-        if any(n == name for n, _ in self.assets):
-            raise ROMException(f"Asset name already exists: {name}")
+        for i, (n, _) in enumerate(self.assets):
+            if n == name:
+                if name not in self.replace:
+                    raise ROMException(f"Asset name already exists: {name}")
+                self.assets[i] = (name, data)
+                return
         self.assets.append((name, data))
 
     def add_binary_data(self, data: bytes, addr: int):
@@ -983,21 +1007,21 @@ class ROM:
                 raise ROMException("No nmi address found in file.")
             addr["nmi"] = data[0] + data[1] * 256
             data = data[2:]
-        if addr["nmi"]:
+        if addr["nmi"] is not None:
             self.add_nmi_vector(addr["nmi"])
         if addr["reset"] is True:
             if len(data) < 2:
                 raise ROMException("No reset address found in file.")
             addr["reset"] = data[0] + data[1] * 256
             data = data[2:]
-        if addr["reset"]:
+        if addr["reset"] is not None:
             self.add_reset_vector(addr["reset"])
         if addr["irq"] is True:
             if len(data) < 2:
                 raise ROMException("No irq address found in file.")
             addr["irq"] = data[0] + data[1] * 256
             data = data[2:]
-        if addr["irq"]:
+        if addr["irq"] is not None:
             self.add_irq_vector(addr["irq"])
         self.add_binary_data(data, addr["data"])
 
@@ -1032,7 +1056,7 @@ class ROM:
             # Decode first line as cp850 because binary garbage can
             # raise here before our better message gets to the user.
             command = f.readline().decode("cp850")
-            if not re.match(f"^#!{SCRIPT_NAME}\\r?\\n$", command, re.IGNORECASE):
+            if not re.match(f"^#!.*{SCRIPT_NAME}", command, re.IGNORECASE):
                 raise ROMException(f"Invalid ROM file: {file}")
             while True:
                 line = f.readline()
@@ -1075,11 +1099,14 @@ class ROM:
 
     def has_reset_vector(self) -> bool:
         """Returns true if $FFFC and $FFFD have been set."""
-        return bool(self.alloc[0xFFFC] and self.alloc[0xFFFD])
+        return bool(self.alloc.get(0xFFFC) and self.alloc.get(0xFFFD))
 
     def next_rom_data(self, addr: int):
         """Find next up-to-1k chunk starting at addr, never crossing 64k page."""
-        for addr in range(addr, 0x1000000):
+        # Bounded by what was allocated rather than by the address space: the
+        # scan to $1000000 costs a third of a second per image, which every
+        # generated ROM and every send_rom was paying to find nothing.
+        for addr in range(addr, max(self.alloc, default=-1) + 1):
             if self.alloc.get(addr):
                 page_end = (addr | 0xFFFF) + 1
                 length = 0
@@ -1090,103 +1117,914 @@ class ROM:
                 return addr, bytearray(self.data[addr + i] for i in range(length))
         return None, None
 
-
-class Emulator:
-    """rp6502-emu discovery and debug-adapter error reporting."""
-
-    # True once we know this run is an `emu` launch: we are the IDE's debug
-    # adapter, so errors must be promoted to DAP (see fatal).
-    launching = False
-
-    @staticmethod
-    def find():
-        """The emulator the tools fetched beside this script, or a bare name.
-
-        A full path is one that is there. A bare name is left for PATH to
-        resolve at launch, which is all there is to go on when the tools
-        fetch could not get an emulator for this machine.
-        """
-        exe = "rp6502-emu.exe" if platform.system() == "Windows" else "rp6502-emu"
-        beside = "rp6502-emu.exe" if "microsoft" in platform.release().lower() else exe
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), beside)
-        return path if os.path.isfile(path) else exe
-
-    @staticmethod
-    def send_dap_error(message: str):
-        """Speak minimal DAP: acknowledge `initialize`, then fail `launch`/`attach`.
-
-        Reads Content-Length framed messages from our stdin (the DAP request
-        stream) and writes responses to stdout. VSCode shows the message from a
-        failed launch/attach response in an error dialog.
-        """
-        stdin = sys.stdin.buffer
-        stdout = sys.stdout.buffer
-        out_seq = 0
-
-        def read_request():
-            header = b""
-            while not header.endswith(b"\r\n\r\n"):
-                byte = stdin.read(1)
-                if not byte:
-                    return None  # stream closed before a full header
-                header += byte
-            length = 0
-            for line in header.split(b"\r\n"):
-                name, sep, value = line.partition(b":")
-                if sep and name.strip().lower() == b"content-length":
-                    length = int(value.strip())
-            body = b""
-            while len(body) < length:
-                chunk = stdin.read(length - len(body))
-                if not chunk:
-                    return None
-                body += chunk
-            return json.loads(body.decode("utf-8"))
-
-        def send(response):
-            nonlocal out_seq
-            out_seq += 1
-            response["seq"] = out_seq
-            data = json.dumps(response).encode("utf-8")
-            stdout.write(
-                b"Content-Length: " + str(len(data)).encode("ascii") + b"\r\n\r\n"
+    def to_bytes(self) -> bytes:
+        """The .rp6502 image: the magic line, the memory chunks as one null
+        asset, then the named ones."""
+        out = f"#!{SCRIPT_NAME}\r\n".encode("ascii")
+        chunks = b""
+        addr, data = self.next_rom_data(0)
+        while data is not None:
+            header = f"${addr:04X} ${len(data):03X} ${binascii.crc32(data):08X}\r\n"
+            chunks += header.encode("ascii") + bytes(data)
+            addr += len(data)
+            addr, data = self.next_rom_data(addr)
+        if chunks:
+            out += f"#>${len(chunks):08X} ${binascii.crc32(chunks):08X}\r\n".encode(
+                "ascii"
             )
-            stdout.write(data)
-            stdout.flush()
+            out += chunks
+        for asset_name, asset_data in self.assets:
+            out += (
+                f"#>${len(asset_data):08X} "
+                f"${binascii.crc32(asset_data):08X} {asset_name}\r\n"
+            ).encode("ascii")
+            out += asset_data
+        return out
 
-        while True:
-            request = read_request()
-            if request is None:
-                return
-            if request.get("type") != "request":
-                continue
-            command = request.get("command")
-            request_seq = request.get("seq", 0)
-            if command in ("launch", "attach"):
-                send(
-                    {
-                        "type": "response",
-                        "request_seq": request_seq,
-                        "success": False,
-                        "command": command,
-                        "message": message,
-                        "body": {
-                            "error": {"id": 1, "format": message, "showUser": True}
-                        },
-                    }
+    def write(self, path) -> int:
+        """The image on disk. Returns its length."""
+        data = self.to_bytes()
+        with open(path, "wb") as file:
+            file.write(data)
+        return len(data)
+
+
+class Symbols(dict):
+    """The symbols of a .sym file. A name can have more than one line: a
+    #define and an address, or one line for each source file. The dict
+    holds each name whose lines agree on one value. A missing file gives an
+    empty table.
+
+    A lookup takes a name, or a source file's path from the project folder,
+    a /, and a name, as in "src/game.c/events". A path picks the lines of
+    that file. A name with no line of its own in the file is the name of
+    the whole program."""
+
+    # One line: a name, a kind, a value, a size, a count and a path. None is
+    # the - of what a line does not have. The path is last, so it can hold
+    # spaces.
+    Line = collections.namedtuple("Line", "name kind value size count path")
+
+    # What each lookup reads, and why a line does not have it.
+    _FORMS = {
+        "": ("value", None),
+        "address": ("value", "is a #define"),
+        "define": ("value", "is not a #define"),
+        "sizeof": ("size", "has no size"),
+        "countof": ("count", "is not an array"),
+    }
+
+    def __init__(self, path):
+        super().__init__()
+        self.lines = {}
+        # A .sym of a name and a value a line, from older tools.
+        self.old = False
+        try:
+            with open(path) as f:
+                for number, text in enumerate(f, 1):
+                    line = Symbols._parse(text)
+                    if not line:
+                        raise ValueError(f"cannot read '{path}' line {number}")
+                    self.old = self.old or line.kind is None
+                    self.lines.setdefault(line.name, []).append(line)
+        except FileNotFoundError:
+            pass
+        for name in self.lines:
+            try:
+                self[name] = self._find("", name)
+            except KeyError:
+                pass
+
+    @staticmethod
+    def _parse(text):
+        """The Line of a line of a .sym file, or None."""
+        words = text.rstrip("\r\n").split(" ", 5)
+        # 2026-11-24: reads the old two-column .sym, so projects built with older tools keep running their tests.
+        if len(words) == 2 and words[0]:
+            try:
+                return Symbols.Line(words[0], None, int(words[1], 0), None, None, None)
+            except ValueError:
+                return None
+        if len(words) != 6 or not words[0] or words[1] not in ("define", "address"):
+            return None
+        try:
+            numbers = [None if w == "-" else int(w, 0) for w in words[2:5]]
+        except ValueError:
+            return None
+        if words[1] == "define" and numbers[0] is None:
+            return None
+        path = None if words[5] == "-" else words[5]
+        return Symbols.Line(words[0], words[1], *numbers, path)
+
+    def _find(self, form, text):
+        """The value that a lookup gives. A lookup that fails raises KeyError
+        with the message that the emulator gives for it."""
+        where, slash, name = text.rpartition("/")
+        # A message starts with what was asked, unless that is the name.
+        asked = f"{form}({text}): " if form else f"{text}: " if slash else ""
+        if self.old and (form or slash):
+            raise KeyError(
+                f"{asked}the .sym was written by older tools; "
+                "rebuild the project with the new ones"
+            )
+        lines = self.lines.get(name, [])
+        if slash:
+            lines = [s for s in lines if s.path == where] or [
+                s for s in lines if s.path is None
+            ]
+        if not lines:
+            raise KeyError(f"unknown name '{text}'")
+        field, why = Symbols._FORMS[form]
+        if form:
+            kind = "define" if form == "define" else "address"
+            kept = [s for s in lines if s.kind == kind]
+        else:
+            kept = lines
+        values = {getattr(s, field) for s in kept}
+        # A size or a count that one line has and another has not is
+        # ambiguous, so it is refused only when no line has it.
+        if not kept or values == {None} and form in ("sizeof", "countof"):
+            raise KeyError(f"{asked}{name} {why}")
+        if len(values) == 1 and None not in values:
+            return values.pop()
+        # Only an address can be missing.
+        if None in values and (form == "address" or len(kept) == 1):
+            if any(s.path for s in kept if s.value is None):
+                raise KeyError(
+                    f"{asked}{name} is in more than one file, "
+                    "so its address is not known; rename one"
                 )
-                return
-            # `initialize` (and anything else before launch) gets a bare success
-            # so the client proceeds to send the launch request we then fail.
-            response = {
-                "type": "response",
-                "request_seq": request_seq,
-                "success": True,
-                "command": command,
-            }
-            if command == "initialize":
-                response["body"] = {}
-            send(response)
+            raise KeyError(f"{asked}{name} is not in the linked program")
+        paths = list(dict.fromkeys(f"{s.path}/{name}" for s in kept if s.path))
+        raise KeyError(f"ambiguous name '{text}'" + (": " + " ".join(paths) if paths else ""))
+
+    def __missing__(self, name):
+        return self._find("", name)
+
+    def address(self, name):
+        """The address of a variable, a function or a label."""
+        return self._find("address", name)
+
+    def define(self, name):
+        """The value of a #define."""
+        return self._find("define", name)
+
+    def sizeof(self, name):
+        """The size of a C object in bytes."""
+        return self._find("sizeof", name)
+
+    def countof(self, name):
+        """The number of elements of a C array."""
+        return self._find("countof", name)
+
+    @staticmethod
+    def text(value: int) -> str:
+        """The text of a value in a .sym file: hex from 0x0000 to 0xFFFF, else decimal."""
+        return f"0x{value:04X}" if 0 <= value <= 0xFFFF else str(value)
+
+    @staticmethod
+    def write(path, lines):
+        """Writes Lines as a .sym file and returns them in their order.
+        Repeated Lines make one line. Values outside int64 are left out."""
+        lines = sorted(
+            {s for s in lines if s.value is None or -(1 << 63) <= s.value < (1 << 63)},
+            key=lambda s: (s.name, s.path or "", s.kind, -1 if s.value is None else s.value),
+        )
+        with open(path, "w") as f:
+            for s in lines:
+                value = "-" if s.value is None else Symbols.text(s.value)
+                words = [s.name, s.kind, value]
+                words += ["-" if n is None else str(n) for n in (s.size, s.count)]
+                f.write(" ".join(words + [s.path or "-"]) + "\n")
+        return lines
+
+    @staticmethod
+    def _split_command(command: str) -> list:
+        """The words of a command from compile_commands.json."""
+        if os.name != "nt":
+            return shlex.split(command)
+        # Windows commands use Windows quoting, and shlex removes the backslashes.
+        parse = ctypes.windll.shell32.CommandLineToArgvW
+        parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+        argc = ctypes.c_int()
+        argv = parse(command, ctypes.byref(argc))
+        words = [argv[i] for i in range(argc.value)]
+        kernel32.LocalFree(argv)
+        return words
+
+    @staticmethod
+    def _sources(commands: str, objects: str) -> list:
+        """The compile_commands.json entries of the C sources that have their
+        object under the objects folder, each with the words before its -o."""
+        with open(commands) as f:
+            entries = json.load(f)
+        objects = os.path.abspath(objects) + os.sep
+        sources = []
+        for entry in entries:
+            words = Symbols._split_command(entry["command"])
+            at = len(words) - 1 - words[::-1].index("-o")
+            obj = os.path.normpath(os.path.join(entry["directory"], words[at + 1]))
+            if obj.startswith(objects) and entry["file"].endswith(".c"):
+                sources.append((entry, words[:at]))
+        return sources
+
+    @staticmethod
+    def _make_deps(path: str, directory: str) -> list:
+        """The prerequisites in a Make dependency file, as absolute paths."""
+        with open(path) as f:
+            text = re.sub(r"\\\r?\n", " ", f.read())
+        deps = []
+        for word in re.split(r"(?<!\\)\s+", text):
+            if word and not word.endswith(":"):
+                word = word.replace("\\ ", " ").replace("\\#", "#").replace("$$", "$")
+                deps.append(os.path.normpath(os.path.join(directory, word)))
+        return deps
+
+    @staticmethod
+    def _first_line(files: list, pattern: str):
+        """The path:line of the first line that matches pattern, or None."""
+        regex = re.compile(pattern)
+        for path in files:
+            with open(path, errors="replace") as f:
+                for number, line in enumerate(f, 1):
+                    if regex.match(line):
+                        return f"{path}:{number}"
+        return None
+
+    @staticmethod
+    def _run_compiler(argv: list, cwd: str):
+        """Runs a compiler, with its stderr in its stdout."""
+        return subprocess.run(
+            argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+
+    @staticmethod
+    def _ask(argv: list, directory: str, stub: str, include: str, asm: str,
+             questions: list):
+        """Compiles a stub that includes the source and asks one question a
+        line. A question with an error is left out, and the stub is
+        compiled again. Returns the assembly and the questions that stay."""
+        live = list(range(len(questions)))
+        while True:
+            with open(stub, "w") as f:
+                f.write(f'#include "{include}"\n')
+                f.writelines(questions[i] + "\n" for i in live)
+            result = Symbols._run_compiler(argv, directory)
+            if result.returncode == 0:
+                break
+            # Line 2+k of the stub holds the question live[k].
+            bad = set()
+            for match in re.finditer(
+                r"^(.+?):(\d+):(?:\d+:)? (?:fatal error|error|fatal):",
+                result.stdout,
+                re.M | re.I,
+            ):
+                k = int(match.group(2)) - 2
+                path = os.path.normpath(os.path.join(directory, match.group(1)))
+                if path == stub and 0 <= k < len(live):
+                    bad.add(live[k])
+            if not bad:
+                sys.exit(result.stdout.rstrip("\n"))
+            live = [i for i in live if i not in bad]
+        with open(asm) as f:
+            return f.read(), live
+
+    @staticmethod
+    def _read_source(entry: dict, flags: list, cc65: bool, work: str, n: int):
+        """The (name, value) pairs of the integer macros of one C source, the
+        (size, count) of each variable and function that it defines, the size
+        the compiler gives each variable in its assembly, the files that its
+        compile reads, and an error for each struct over
+        65535 bytes. A function has no size, and only an array has a count."""
+        directory, source = entry["directory"], entry["file"]
+
+        # A function-like macro has "(" after its name, so it does not match.
+        listing = os.path.join(work, f"{n}.dm")
+        mode = ["-E", "-Wc", "-dM"] if cc65 else ["-dM", "-E"]
+        result = Symbols._run_compiler(
+            flags + mode + ["-o", listing, source], directory
+        )
+        if result.returncode:
+            sys.exit(result.stdout.rstrip("\n"))
+        names = []
+        with open(listing, errors="replace") as f:
+            for line in f:
+                match = re.match(r"#define ([A-Za-z_]\w*) +\S", line)
+                if match:
+                    names.append(match.group(1))
+
+        stub = os.path.join(work, f"{n}.c")
+        asm = os.path.join(work, f"{n}.s")
+        dep = os.path.join(work, f"{n}.d")
+        wide = "unsigned long" if cc65 else "unsigned long long"
+        if cc65:
+            mode = ["--create-full-dep", dep]
+        else:
+            # The assembly keeps the variables that nothing uses, as cc65's does.
+            mode = ["-fno-lto", "-ferror-limit=0", "-fno-color-diagnostics"]
+            mode += ["-fkeep-persistent-storage-variables", "-MD", "-MF", dep]
+        # CMake 3.21 reads a -S in the cc65 wrapper call as its own option, which
+        # takes the next word as a folder, so -S comes right before the stub.
+        # cc65 aborts on an error message with a long file name, so the stub is
+        # named by its path from the compile folder.
+        argv = flags + ["-I", os.path.dirname(source)] + mode
+        argv += ["-o", asm, "-S", os.path.relpath(stub, directory)]
+        # The stub includes the source by its real path from the stub's folder,
+        # so the compiler opens this source and no other file of the same name.
+        include = os.path.relpath(os.path.realpath(source), os.path.realpath(work))
+        include = include.replace(os.sep, "/")
+        # The source alone, compiled, shows what it defines. cc65 puts _
+        # before a C name, and a function in .proc.
+        text, _ = Symbols._ask(argv, directory, stub, include, asm, [])
+        if cc65:
+            pattern = r"^(\.proc\s+)?_([A-Za-z_]\w*):"
+        else:
+            pattern = r"^\s*\.type\s+([A-Za-z_]\w*),@(function|object)"
+        functions, objects = {}, {}
+        for m in re.finditer(pattern, text, re.M):
+            kind, name = m.groups() if cc65 else m.groups()[::-1]
+            (objects if kind in (None, "object") else functions)[name] = None
+        objects = list(objects)
+        # The size the compiler gives each object, which the link keeps. It
+        # can be more than sizeof, as for an initialized flexible array member.
+        emitted = {} if cc65 else {
+            m.group(1): int(m.group(2))
+            for m in re.finditer(r"^\s*\.size\s+([A-Za-z_]\w*),\s*(\d+)\s*$", text, re.M)
+        }
+
+        # Each macro becomes two constants: its value, and 1 if it is negative.
+        # "| 0" is an error for floats and pointers. Each variable becomes its
+        # size and, for an array, its count. An array, unlike a pointer, is
+        # not of the type of a pointer to its first element, and that pointer
+        # is a constant. cc65 has no __typeof__, and clang takes a const
+        # pointer to a string as a constant, so each compiler has its test.
+        if cc65:
+            array = "const volatile void *const _arr_{0} = &({1})[0];"
+        else:
+            array = (
+                "_Static_assert(!__builtin_types_compatible_p("
+                '__typeof__({1}), __typeof__(&({1})[0])), "");'
+            )
+        questions = []
+        for i, name in enumerate(names):
+            questions.append(
+                f"const {wide} _sym_{i} = ({wide})(({name}) | 0); "
+                f"const unsigned char _neg_{i} = ({name}) < 0;"
+            )
+        for i, name in enumerate(objects):
+            questions.append(f"const {wide} _siz_{i} = sizeof({name});")
+            questions.append(
+                array.format(i, name)
+                + f" const {wide} _cnt_{i} = sizeof({name}) / sizeof(({name})[0]);"
+            )
+        text, live = "", []
+        if questions:
+            text, live = Symbols._ask(argv, directory, stub, include, asm, questions)
+        # cc65 writes ".dword $XXXXXXXX" and ".byte $XX", llvm-mos writes decimal.
+        if cc65:
+            pattern = r"^__(sym|neg|siz|cnt)_(\d+):\s*\.(?:dword|byte)\s+\$([0-9A-Fa-f]+)"
+            base, bits = 16, 32
+        else:
+            pattern = r"^_(sym|neg|siz|cnt)_(\d+):\s*\.(?:quad|byte)\s+(-?\d+)"
+            base, bits = 10, 64
+        found = {
+            (m.group(1), int(m.group(2))): int(m.group(3), base)
+            for m in re.finditer(pattern, text, re.M)
+        }
+        pairs = []
+        for i in live:
+            if i < len(names):
+                value = found[("sym", i)] & ((1 << bits) - 1)
+                if found[("neg", i)]:
+                    value -= 1 << bits
+                pairs.append((names[i], value))
+        sizes = {name: (None, None) for name in functions}
+        for i, name in enumerate(objects):
+            sizes[name] = (found.get(("siz", i)), found.get(("cnt", i)))
+
+        files = []
+        for path in Symbols._make_deps(dep, directory):
+            if path != stub and path not in files:
+                files.append(path)
+
+        # cc65 gives an error for a struct over 65535 bytes, llvm-mos does not.
+        errors = []
+        if not cc65:
+            argv = flags + [
+                "-Xclang",
+                "-fdump-record-layouts-complete",
+                "-fsyntax-only",
+            ]
+            layouts = subprocess.run(
+                argv + [source],
+                cwd=directory,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).stdout
+            for block in layouts.split("*** Dumping AST Record Layout")[1:]:
+                head = re.search(r"^\s*0 \| (struct|union) (.+)$", block, re.M)
+                size = re.search(r"\[sizeof=(\d+),", block)
+                if not head or not size or int(size.group(1)) <= 0xFFFF:
+                    continue
+                kind, name = head.groups()
+                unnamed = re.fullmatch(r".*\(unnamed at (.+?)(:\d+:\d+)\)", name)
+                if unnamed:
+                    path = os.path.normpath(os.path.join(directory, unnamed.group(1)))
+                    where, what = path + unnamed.group(2), kind
+                else:
+                    where = Symbols._first_line(
+                        files, rf".*\b{kind}\s+{re.escape(name)}\b"
+                    )
+                    where, what = where or source, f"{kind} {name}"
+                errors.append(
+                    f"{where}: error: {what} is {size.group(1)} bytes, larger than 65535"
+                )
+        return pairs, sizes, emitted, files, errors
+
+    @staticmethod
+    def _dbg_symbols(path: str) -> list:
+        """The (name, value) pairs of a cc65 .dbg file. cc65 puts _ before a C
+        name, so a name _x is also given as x."""
+        pairs = []
+        with open(path, errors="replace") as f:
+            for line in f:
+                if not line.startswith("sym\t"):
+                    continue
+                fields = dict(re.findall(r'(\w+)=("[^"]*"|[^,\n]*)', line[4:]))
+                name = fields.get("name", "").strip('"')
+                skip = fields.get("type") == "imp" or name.startswith("@")
+                if skip or "val" not in fields:
+                    continue
+                value = int(fields["val"], 0)
+                pairs.append((name, value))
+                if name.startswith("_") and len(name) > 1:
+                    pairs.append((name[1:], value))
+        return pairs
+
+    @staticmethod
+    def elf_symbols(path: str) -> list:
+        """The (name, value, size, kind) of each symbol of the symbol table
+        of a little-endian ELF32 file, such as a program llvm-mos links or a
+        Picocomputer's firmware. kind is "object", "function" or None.
+        Section and file symbols are left out."""
+        with open(path, "rb") as f:
+            data = f.read()
+        (shoff,) = struct.unpack_from("<I", data, 0x20)
+        shentsize, shnum = struct.unpack_from("<HH", data, 0x2E)
+        sections = [
+            struct.unpack_from("<10I", data, shoff + i * shentsize)
+            for i in range(shnum)
+        ]
+        pairs = []
+        for _, kind, _, _, offset, size, link, _, _, _ in sections:
+            if kind != 2:  # SHT_SYMTAB
+                continue
+            strings = sections[link][4]
+            for at in range(offset, offset + size, 16):
+                name, value, length, info = struct.unpack_from("<IIIB", data, at)
+                if not name or (info & 0xF) in (3, 4):  # STT_SECTION, STT_FILE
+                    continue
+                end = data.index(b"\0", strings + name)
+                kind = {1: "object", 2: "function"}.get(info & 0xF)
+                pairs.append((data[strings + name : end].decode(), value, length, kind))
+        return pairs
+
+    @staticmethod
+    def _path(entry: dict, root: str) -> str:
+        """The path of the source of a compile_commands.json entry from the
+        project folder, with /."""
+        source = os.path.realpath(os.path.join(entry["directory"], entry["file"]))
+        try:
+            source = os.path.relpath(source, os.path.realpath(root))
+        except ValueError:  # on another drive
+            pass
+        return source.replace(os.sep, "/")
+
+    @staticmethod
+    def build(linked, out, commands, objects, work, aligns, root) -> list:
+        """Writes the .sym file of a linked program. Returns the error lines."""
+        target = os.path.splitext(os.path.basename(out))[0]
+        errors = []
+        patterns = []
+        for regex in aligns:
+            try:
+                patterns.append((regex, re.compile(regex)))
+            except re.error as e:
+                errors.append(f'rp6502_align({target} "{regex}"): {e}')
+
+        # Each value of the link has what the link says it is: a variable's
+        # size, or "function". cc65's .dbg says nothing, and needs not, as
+        # cc65 removes nothing, so a source's own value is always there.
+        # Link-time optimization gives a static that has the name of another
+        # a number, as in hit.6. A C name has no dot, so the number goes.
+        cc65 = linked.endswith(".dbg")
+        linker = {}
+        if cc65:
+            for name, value in Symbols._dbg_symbols(linked):
+                linker.setdefault(name, set()).add((value, None))
+        else:
+            for name, value, size, kind in Symbols.elf_symbols(linked):
+                name = re.sub(r"\.\d+$", "", name)
+                what = size if kind == "object" else kind or ""
+                linker.setdefault(name, set()).add((value, what))
+        work = os.path.abspath(work)
+        os.makedirs(work, exist_ok=True)
+        sources = Symbols._sources(commands, objects)
+        files, reads = [], {}
+        defines, defined, emitted_in = {}, {}, {}
+        with concurrent.futures.ThreadPoolExecutor(len(sources) or 1) as pool:
+            jobs = [
+                pool.submit(Symbols._read_source, entry, flags, cc65, work, n)
+                for n, (entry, flags) in enumerate(sources)
+            ]
+            for (entry, _), job in zip(sources, jobs):
+                found, sizes, emitted, read, records = job.result()
+                source = Symbols._path(entry, root)
+                for name, value in found:
+                    defines.setdefault(name, {})[source] = value
+                for name, size in sizes.items():
+                    defined.setdefault(name, {})[source] = size
+                    emitted_in.setdefault(name, {})[source] = emitted.get(name)
+                files += [path for path in read if path not in files]
+                reads[source] = read
+                errors += [line for line in records if line not in errors]
+
+        # A name that means the same in every source has one line with no
+        # path. Otherwise each source that has it has its line.
+        Line = Symbols.Line
+        lines = []
+        for name, values in defines.items():
+            if len(set(values.values())) == 1:
+                lines.append(Line(name, "define", values.popitem()[1], None, None, None))
+            else:
+                lines += [Line(name, "define", v, None, None, p) for p, v in values.items()]
+        for name in set(linker) | set(defined):
+            values, homes = linker.get(name, set()), defined.get(name, {})
+            # A value is a source's variable only when the link says it has
+            # the size the compiler gives it, and its function only when the
+            # link says it is a function. LTO can remove a source's static and
+            # keep a library's of the same name.
+            if len(homes) == 1:
+                source, (size, _) = next(iter(homes.items()))
+                want = "function" if size is None else emitted_in[name][source] or size
+                values = {(v, what) for v, what in values if what in (None, want)}
+            values = {v for v, _ in values}
+            if len(values) > 1 or len(homes) > 1:
+                # The link does not say which address is which file's.
+                lines += [Line(name, "address", None, *size, p) for p, size in homes.items()]
+                if not homes:
+                    lines += [Line(name, "address", v, None, None, None) for v in values]
+                continue
+            size = next(iter(homes.values()), (None, None))
+            value = next(iter(values), None)
+            # Without an address or a size, a line says nothing.
+            if value is not None or size[0] is not None:
+                lines.append(Line(name, "address", value, *size, None))
+
+        lines = Symbols.write(out, lines)
+        for number, s in enumerate(lines, 1):
+            regex = next((r for r, p in patterns if p.fullmatch(s.name)), None)
+            if regex is None or s.value is None or (0 <= s.value <= 0xFFFF and s.value % 2 == 0):
+                continue
+            why = "odd" if 0 <= s.value <= 0xFFFF else "outside 0x0000-0xFFFF"
+            where = None
+            if s.kind == "define":
+                # A path's line is the #define that the source compiled with.
+                where = Symbols._first_line(
+                    reads[s.path] if s.path else files,
+                    rf"\s*#\s*define\s+{re.escape(s.name)}\b",
+                )
+            where = where or f"{out}:{number}"
+            errors.append(
+                f"{where}: error: {s.name} is {Symbols.text(s.value)}, which is {why}; "
+                f'rp6502_align({target} "{regex}")'
+            )
+        return errors
+
+
+class ScriptError(Exception):
+    """A script command that failed, or an emulator that exited with an error.
+    status holds the fields of the status line of a failed command."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status or {}
+
+
+class Emu:
+    """An emulator that a test drives with script commands. The command is
+    $RP6502_EMU --script - <args> <the emulator's words of sys.argv[1:]>,
+    with the ROM arguments after -- from one of the two. A with statement
+    closes the emulator, or kills it when the block raises.
+
+    Every word of sys.argv[1:] is the emulator's until the test reads its
+    own words with parse_args(). From then on, the emulator's
+    words are the options that it lists, with their values, the words that
+    are not options, and the words after --.
+
+    The emulator keeps SAVE: in the test's --save-file, save.sav. An
+    emulator started while another holds it gets its own file beside it,
+    save_1.sav, then save_2.sav, and so on, each deleted before the emulator
+    starts, so SAVE: starts empty. A --save-file in <args> replaces
+    either."""
+
+    # The option that rp6502_test() gives every test, which a --save-file
+    # given to Emu() replaces.
+    _REPLACEABLE = {"save-file"}
+    # The .sav files that running emulators hold, from their Emu().
+    _held = set()
+    # How many emulators took a .sav beside the test's. Each one takes the
+    # next number, so no number goes to two emulators.
+    _beside = 0
+
+    @staticmethod
+    def _actions(parser):
+        """The actions of <parser> and of its subparsers."""
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub in action.choices.values():
+                    yield from Emu._actions(sub)
+            else:
+                yield action
+
+    # The options of each emulator, from _options().
+    _listed = {}
+    # The words of sys.argv[1:] that are not options and that the test left
+    # to the emulator, once the test reads its own words. None before.
+    _roms = None
+
+    def __init__(self, *args):
+        self._save = Emu._save_file(args)
+        if self._save in Emu._held:
+            # The test's .sav is held, so this emulator takes a new one
+            # beside it: save_1.sav, then save_2.sav, and so on, deleted first
+            # so SAVE: starts empty.
+            Emu._beside += 1
+            root, ext = os.path.splitext(self._save)
+            self._save = f"{root}_{Emu._beside}{ext}"
+            try:
+                os.remove(self._save)
+            except FileNotFoundError:
+                pass
+            args = ("--save-file", self._save) + args
+        cmd = Emu.command("--script", "-", *args)
+        self.sym = Symbols(os.path.splitext(Emu._boots(cmd[1:]))[0] + ".sym")
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if self._save:
+            Emu._held.add(self._save)
+        try:
+            self.cmd("reply")
+        except BaseException:
+            self._kill()
+            raise
+
+    @staticmethod
+    def _save_file(args):
+        """The .sav of the test, the value of the --save-file of
+        sys.argv[1:], when <args> has no --save-file of its own. None
+        otherwise."""
+        options = Emu._options()
+        if "save-file" in Emu._names(Emu._split(list(args))[0], options)[0]:
+            return None
+        words = Emu._split(sys.argv[1:])[0]
+        for i, word in enumerate(words):
+            if Emu._option(word, options) == "save-file":
+                if "=" in word:
+                    return word.split("=", 1)[1]
+                return words[i + 1] if i + 1 < len(words) else None
+        return None
+
+    @staticmethod
+    def command(*args) -> list:
+        """The command line $RP6502_EMU <args> <the emulator's words of
+        sys.argv[1:]>, with the ROM arguments after -- from one of the two.
+        A --save-file in <args> replaces the one of sys.argv[1:]. Any other
+        option in both, a ROM in both, or ROM arguments in both, raise
+        ScriptError."""
+        options = Emu._options()
+        given, given_rom = Emu._split(list(args))
+        argv, argv_rom = Emu._split(sys.argv[1:])
+        if Emu._roms is not None:
+            argv = Emu._take(argv, options)[0] + Emu._roms
+        given_names, given_roms = Emu._names(given, options)
+        argv = Emu._drop(argv, Emu._REPLACEABLE & set(given_names), options)
+        argv_names, argv_roms = Emu._names(argv, options)
+        for name in given_names:
+            if name in argv_names:
+                raise ScriptError(f"--{name} is in Emu() and in the arguments of the test")
+        if given_roms and argv_roms:
+            raise ScriptError("a ROM is in Emu() and in the arguments of the test")
+        if given_rom and argv_rom:
+            raise ScriptError(
+                "ROM arguments are in Emu() and in the arguments of the test")
+        cmd = [os.environ["RP6502_EMU"]] + given + argv
+        rom_args = given_rom or argv_rom
+        if rom_args:
+            cmd += ["--"] + rom_args
+        return cmd
+
+    @staticmethod
+    def _options():
+        """The long options of $RP6502_EMU, as a dict of each name to whether
+        it takes a value, from its --list-options. An emulator without
+        --list-options is too old for these tools and raises ScriptError."""
+        emu = os.environ["RP6502_EMU"]
+        if emu not in Emu._listed:
+            result = subprocess.run([emu, "--list-options"],
+                                    stdin=subprocess.DEVNULL,
+                                    capture_output=True, encoding="utf-8",
+                                    errors="replace")
+            if result.returncode:
+                raise ScriptError(
+                    f"{emu} is too old for these tools: update the emulator")
+            Emu._listed[emu] = {
+                word[2:].rstrip("="): word.endswith("=")
+                for word in result.stdout.split()}
+        return Emu._listed[emu]
+
+    @staticmethod
+    def _option(word, options):
+        """The option of <options> that getopt_long in the emulator reads
+        <word> as: --name or --name=value, where name is the whole name of an
+        option or the start of one name only. None for any other word."""
+        if not word.startswith("--"):
+            return None
+        name = word[2:].split("=", 1)[0]
+        if name in options:
+            return name
+        names = [option for option in options if option.startswith(name)]
+        return names[0] if len(names) == 1 else None
+
+    @staticmethod
+    def _take(words, options) -> tuple:
+        """Splits <words>, the words before --, into the options of
+        <options> with their values and the other words."""
+        taken, rest = [], []
+        i = 0
+        while i < len(words):
+            name = Emu._option(words[i], options)
+            if name is None:
+                rest.append(words[i])
+            else:
+                count = 2 if options[name] and "=" not in words[i] else 1
+                taken += words[i : i + count]
+                i += count - 1
+            i += 1
+        return taken, rest
+
+    @staticmethod
+    def _drop(words, names, options) -> list:
+        """<words>, the words before --, without the options of <names> and
+        their values."""
+        kept = []
+        i = 0
+        while i < len(words):
+            name = Emu._option(words[i], options)
+            count = 2 if name and options[name] and "=" not in words[i] else 1
+            if name not in names:
+                kept += words[i : i + count]
+            i += count
+        return kept
+
+    @staticmethod
+    def _positional(word) -> bool:
+        """Whether getopt_long reads <word> as a word that is not an
+        option."""
+        return word == "-" or not word.startswith("-")
+
+    @staticmethod
+    def _split(words) -> tuple:
+        """Splits <words> at the first -- into the options and the ROM
+        arguments."""
+        if "--" not in words:
+            return words, []
+        split = words.index("--")
+        return words[:split], words[split + 1 :]
+
+    @staticmethod
+    def _names(words, options) -> tuple:
+        """The option names and the ROMs in <words>. An empty word is no
+        ROM, as for the emulator. <options> is from _options()."""
+        names, roms = [], []
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word.startswith("--") and len(word) > 2:
+                name = word[2:].split("=", 1)[0]
+                name = Emu._option(word, options) or name
+                valued = options.get(name, False)
+                names.append(name)
+                if "=" not in word and valued:
+                    i += 1
+            elif word:
+                roms.append(word)
+            i += 1
+        return names, roms
+
+    @staticmethod
+    def _boots(words) -> str:
+        """The ROM that the emulator boots: the first .rp6502 before --, else
+        ''."""
+        for word in words:
+            if word == "--":
+                break
+            if word.endswith(".rp6502"):
+                return word
+        return ""
+
+    def cmd(self, line):
+        """Sends one script command and returns the text after ok. A fail
+        raises ScriptError with the line, the reason and the rest of stdout."""
+        self._proc.stdin.write(line + "\n")
+        self._proc.stdin.flush()
+        reply = self._proc.stdout.readline()
+        if not reply:
+            raise ScriptError(f"{line}: the emulator exited before it answered")
+        reply = reply.rstrip("\n")
+        if reply.startswith("fail"):
+            status = self._proc.stdout.readline()
+            rest = self._proc.stdout.read()
+            # An emulator from an older release prints no status line.
+            if not status.startswith("PC="):
+                status, rest = "", status + rest
+            status = status.rstrip("\n")
+            raise ScriptError(f"{line}: {reply[5:]}\n{status}\n{rest}".rstrip("\n"),
+                              Emu._fields(status) if status else {})
+        if reply != "ok" and not reply.startswith("ok "):
+            raise ScriptError(f"{line}: unexpected answer {reply!r}")
+        return reply[3:]
+
+    def status(self) -> dict:
+        """Sends status and returns its fields as a dict of ints, with ROM as a
+        str."""
+        return Emu._fields(self.cmd("status"))
+
+    @staticmethod
+    def _fields(line) -> dict:
+        """The fields of a status line. ROM is last, and its value is the rest
+        of the line."""
+        fields, _, rom = line.partition(" ROM=")
+        status = {}
+        for field in fields.split():
+            name, _, value = field.partition("=")
+            status[name] = int(value[1:], 16) if value.startswith("$") else int(value)
+        status["ROM"] = rom
+        return status
+
+    def close(self):
+        """Ends the script and waits for the emulator to exit. An exit code
+        other than 0 raises ScriptError."""
+        self._proc.communicate()
+        Emu._held.discard(self._save)
+        if self._proc.returncode:
+            raise ScriptError(f"the emulator exited with code {self._proc.returncode}")
+
+    def _kill(self):
+        """Kills the emulator and waits for it to exit."""
+        self._proc.kill()
+        self._proc.communicate()
+        Emu._held.discard(self._save)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        if kind is None:
+            self.close()
+        else:
+            self._kill()
+
+
+def parse_args(parser) -> argparse.Namespace:
+    """Parses the test's own words in sys.argv[1:] with <parser>, an
+    argparse.ArgumentParser, and returns what parser.parse_args() returns.
+    The emulator takes its options with their values, the words after --,
+    and the words that are not options and that <parser> does not take. An
+    option of <parser> that the emulator would take raises ScriptError."""
+    options = Emu._options()
+    for action in Emu._actions(parser):
+        # The -h and --help of argparse: -h is the test's, --help the
+        # emulator's.
+        if isinstance(action, argparse._HelpAction):
+            continue
+        for string in action.option_strings:
+            if Emu._option(string, options):
+                raise ScriptError(f"{string} is reserved for the emulator")
+    rest = Emu._take(Emu._split(sys.argv[1:])[0], options)[1]
+    args, extras = parser.parse_known_args(rest)
+    unknown = [word for word in extras if not Emu._positional(word)]
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+    Emu._roms = [word for word in extras if Emu._positional(word)]
+    return args
 
 
 def exec_args():
@@ -1195,160 +2033,263 @@ def exec_args():
         def __init__(self, prog):
             super().__init__(prog, max_help_position=27)
 
+        def _format_args(self, action, default_metavar):
+            # The usage shows the metavar of REMAINDER, not "...".
+            if action.nargs == argparse.REMAINDER:
+                return f"[{action.metavar} ...]"
+            return super()._format_args(action, default_metavar)
+
     parser = argparse.ArgumentParser(
-        description="Interface with RIA console. Manage ROM packaging.",
+        description="Run ROMs on an RP6502-PICO, and package ROMs.",
+        epilog="For the options of a subcommand, add -h after it, as in: "
+        "rp6502.py run -h",
         formatter_class=CustomFormatter,
     )
-    sp = parser.add_subparsers(dest="command", required=True)
-    cmds = {
-        "term": ("Attach to the RIA console.", None),
-        "emu": ("Launch emulator from config (for IDE).", None),
-        "run": ("Run local ROM by sending to RIA.", 1),
-        "upload": ("Upload local files to RIA USB storage.", "+"),
-        "basic": ("Executes a program with the installed BASIC.", 1),
-        "create": (
-            "Create local ROM file from a file. Additional local ROM files will be merged.",
-            "+",
-        ),
-    }
-    parsers = {}
-    for cmd, (desc, nargs) in cmds.items():
-        parsers[cmd] = sp.add_parser(cmd, description=desc, help=desc)
-        if nargs:
-            parsers[cmd].add_argument(
-                "filename",
-                nargs=nargs,
-                help="Local filename." if nargs == 1 else "Local filename(s).",
-            )
-    # Everything after the ROM filename is the ROM's argv, like `LOAD rom args...`.
-    parsers["run"].add_argument(
+    # Support for older projects that give the options before the subcommand.
+    for flags, dest, default in (
+        (("-a", "--address"), "address", None),
+        (("-o",), "out", None),
+        (("-n", "--nmi"), "nmi", None),
+        (("-r", "--reset"), "reset", None),
+        (("-i", "--irq"), "irq", None),
+        (("-c", "--config"), "config", None),
+        (("-d", "-D", "--device"), "device", None),
+        (("-k", "--key"), "key", None),
+        (("-w", "--workdir"), "workdir", None),
+        (("-t", "--term"), "term", None),
+    ):
+        parser.add_argument(*flags, dest=dest, default=default, help=argparse.SUPPRESS)
+    sp = parser.add_subparsers(dest="command", required=True, metavar="subcommand")
+
+    def subcommand(name, text):
+        return sp.add_parser(
+            name, help=text, description=text, formatter_class=CustomFormatter
+        )
+
+    def option(sub, *flags, **kwargs):
+        # An option not given after the subcommand keeps its value from before
+        # the subcommand.
+        sub.add_argument(*flags, default=argparse.SUPPRESS, **kwargs)
+
+    def connection(sub):
+        option(
+            sub,
+            "-c",
+            "--config",
+            dest="config",
+            metavar="file",
+            help="The settings file.",
+        )
+        option(
+            sub,
+            "-d",
+            "--device",
+            dest="device",
+            metavar="dev",
+            help="The serial port, or the hostname or IP address for telnet. "
+            f"Default {Console.default_device()}.",
+        )
+        # Hidden alias for anyone used to minicom -D /dev/
+        option(sub, "-D", dest="device", help=argparse.SUPPRESS)
+        option(
+            sub,
+            "-k",
+            "--key",
+            dest="key",
+            metavar="key",
+            help="The passkey that telnet requires.",
+        )
+        option(
+            sub,
+            "-w",
+            "--workdir",
+            dest="workdir",
+            metavar="dir",
+            help="The directory to work in, from the root of the current drive.",
+        )
+
+    def terminal(sub, when):
+        option(
+            sub,
+            "-t",
+            "--term",
+            dest="term",
+            metavar="bool",
+            help=f"Open a terminal on the console {when}. Default True.",
+        )
+
+    run = subcommand("run", "Upload a ROM to the RP6502-PICO, load it, and open a terminal.")
+    connection(run)
+    terminal(run, "after the load")
+    run.add_argument("filename", nargs=1, metavar="rom", help="The ROM.")
+    # Everything after the ROM is the ROM's argv, like `LOAD rom args...`.
+    run.add_argument(
         "rom_args",
         nargs=argparse.REMAINDER,
         metavar="args",
-        help="Arguments passed to the ROM.",
+        help="Arguments for the ROM.",
     )
-    parser.add_argument(
+
+    upload = subcommand("upload", "Upload files to the RP6502-PICO.")
+    connection(upload)
+    option(
+        upload,
+        "-o",
+        dest="out",
+        metavar="name",
+        help="The destination name, when you upload one file.",
+    )
+    upload.add_argument("filename", nargs="+", metavar="file", help="A file to upload.")
+
+    term = subcommand("term", "Open a terminal on the console.")
+    connection(term)
+
+    basic = subcommand(
+        "basic",
+        "Send a BASIC program to the BASIC installed on the RP6502-PICO, and run it.",
+    )
+    connection(basic)
+    terminal(basic, "after the run")
+    basic.add_argument("filename", nargs=1, metavar="program", help="The BASIC program.")
+
+    create = subcommand("create", "Package a file into a ROM, and merge ROMs into it.")
+    option(create, "-o", dest="out", metavar="out", help="The ROM file to write.")
+    option(
+        create,
         "-a",
         "--address",
         dest="address",
         metavar="addr",
-        help="Asset name (string) or starting address of binary data.",
+        help="An address, RAM(<x>), XRAM(<x>), an asset name, or 'file' for the "
+        "address at the start of the file. <x> is a number, or a name or a path "
+        "in --sym.",
     )
-    parser.add_argument("-o", dest="out", metavar="name", help="Output path/filename.")
-    parser.add_argument(
-        "-n",
-        "--nmi",
-        dest="nmi",
-        metavar="addr",
-        help="NMI vector for $FFFA-$FFFB or `file` to read from file.",
-    )
-    parser.add_argument(
-        "-r",
-        "--reset",
-        dest="reset",
-        metavar="addr",
-        help="Reset vector for $FFFC-$FFFD or `file` to read from file.",
-    )
-    parser.add_argument(
-        "-i",
-        "--irq",
-        dest="irq",
-        metavar="addr",
-        help="IRQ vector for $FFFE-$FFFF or `file` to read from file.",
-    )
-
-    parser.add_argument(
-        "-c",
-        "--config",
-        dest="config",
+    for flags, dest, vector in (
+        (("-r", "--reset"), "reset", "reset vector at $FFFC-$FFFD"),
+        (("-i", "--irq"), "irq", "IRQ vector at $FFFE-$FFFF"),
+        (("-n", "--nmi"), "nmi", "NMI vector at $FFFA-$FFFB"),
+    ):
+        option(
+            create,
+            *flags,
+            dest=dest,
+            metavar="addr",
+            help=f"The {vector}: an address, or 'file' for the address in the file.",
+        )
+    create.add_argument(
+        "--replace",
+        action="append",
+        default=[],
         metavar="name",
-        help=f"Configuration file for debug settings.",
+        help="A later asset with this name replaces an earlier one. Repeatable.",
     )
-    parser.add_argument(
-        "-d",
-        "--device",
-        dest="device",
-        metavar="dev",
-        default=Console.default_device(),
-        help=f"Serial device or telnet address:port. Default={Console.default_device()}",
+    create.add_argument(
+        "--sym",
+        nargs="?",
+        metavar="symfile",
+        help="The .sym file with the symbols for -a RAM(<x>) and -a XRAM(<x>).",
     )
-    parser.add_argument(
-        # Hidden alias for anyone used to minicom -D /dev/
-        "-D",
-        dest="device",
-        metavar="dev",
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
+    create.add_argument(
+        "filename",
+        nargs=1,
+        metavar="file",
+        help="The file to package. Without -a, a ROM to merge.",
     )
-    parser.add_argument(
-        "-k",
-        "--key",
-        dest="key",
-        metavar="key",
-        default=None,
-        help="Passkey for telnet authentication. Device becomes telnet host.",
+    create.add_argument("roms", nargs="*", metavar="rom", help="A ROM to merge.")
+
+    sym = subcommand("sym", "Write the .sym file of a linked program.")
+    option(sym, "-o", dest="out", metavar="out", help="The .sym file to write.")
+    sym.add_argument(
+        "--commands",
+        required=True,
+        metavar="file",
+        help="The compile_commands.json of the build.",
     )
-    parser.add_argument(
-        "-w",
-        "--workdir",
-        dest="workdir",
+    sym.add_argument(
+        "--objects",
+        required=True,
         metavar="dir",
-        default=None,
-        help="Remote directory to work in.",
+        help="The object directory of the target, CMakeFiles/<target>.dir.",
     )
-    parser.add_argument(
-        "-t",
-        "--term",
-        dest="term",
-        metavar="bool",
-        default="True",
-        help=f"Attach to console terminal on run.",
+    sym.add_argument(
+        "--work", required=True, metavar="dir", help="A directory for temporary files."
     )
+    sym.add_argument(
+        "--root",
+        required=True,
+        metavar="dir",
+        help="The project folder. The paths of the sources are from it.",
+    )
+    sym.add_argument(
+        "--align",
+        action="append",
+        default=[],
+        metavar="regex",
+        help="The value of each symbol that matches must be even and within "
+        "0x0000-0xFFFF. Repeatable.",
+    )
+    sym.add_argument("filename", nargs=1, metavar="linked", help="The linker output.")
+
     args = parser.parse_args()
-    Emulator.launching = args.command == "emu"
+    if args.command in ("create", "sym") and not args.out:
+        parser.error(f"{args.command} requires -o")
+    if args.command == "create":
+        args.filename += args.roms
 
     # Config file (shared with the emulator, which owns it in ImGui ini format).
     if args.config:
+        pico = f"{SCRIPT_NAME}][PICO"
+        # The older name of the section, still read and never renamed.
         launch = f"{SCRIPT_NAME}][Launch"
         config = configparser.ConfigParser(interpolation=None)
+        # Python 3.9 and older end a section name at the first "]".
+        config.SECTCRE = re.compile(r"\[(?P<header>.+)\]")
         try:
-            existed = os.path.exists(args.config)
-            if existed:
+            if os.path.exists(args.config):
                 # configparser.read() silently skips unreadable files
                 if not os.access(args.config, os.R_OK):
                     raise PermissionError("permission denied")
                 config.read(args.config)
-            # Upgrade a legacy plain [RP6502] to [RP6502][Launch].
-            upgrading = config.has_section(SCRIPT_NAME) and not config.has_section(
-                launch
-            )
-            if (not existed) or upgrading:
+            if not config.has_section(pico) and not config.has_section(launch):
                 old = (
                     dict(config[SCRIPT_NAME]) if config.has_section(SCRIPT_NAME) else {}
                 )
                 pick = lambda k: old.get(k, "")
-                config.remove_section(SCRIPT_NAME)  # drop legacy [RP6502]
                 # User always sees the full list of keys, even when blank.
-                config[launch] = {
-                    "emulator": pick("emulator") or Emulator.find(),
-                    "device": pick("device") or args.device,
+                config[pico] = {
+                    "device": pick("device") or args.device or Console.default_device(),
                     "key": pick("key") or args.key or "",
                     "workdir": pick("workdir") or args.workdir or "",
                     "args": pick("args"),
-                    "term": pick("term") or args.term,
+                    "term": pick("term") or args.term or "True",
                 }
-                with open(args.config, "w") as cfg:
-                    config.write(cfg)
+                # Inserted as text at the front of the file, where the user
+                # finds it. A configparser rewrite would lowercase the keys of
+                # the emulator's sections.
+                section = configparser.ConfigParser(interpolation=None)
+                section[pico] = config[pico]
+                text = io.StringIO()
+                section.write(text)
+                rest = b""
+                if os.path.exists(args.config):
+                    with open(args.config, "rb") as cfg:
+                        rest = cfg.read()
+                with open(args.config, "wb") as cfg:
+                    cfg.write(text.getvalue().encode() + rest)
         except (configparser.Error, OSError) as e:
             raise RuntimeError(f"Cannot load config {args.config}: {e}")
-        if config.has_section(launch):
-            sec = config[launch]
-            args.workdir = sec.get("workdir", "") or args.workdir or None
-            args.emulator = sec.get("emulator", "")
-            args.device = sec.get("device", args.device)
-            args.key = sec.get("key", "") or args.key or None
-            args.term = sec.get("term", args.term)
-            args.config_args = sec.get("args", "")
+        # An option on the command line takes precedence over the file.
+        sec = config[pico if config.has_section(pico) else launch]
+        args.workdir = args.workdir or sec.get("workdir", "") or None
+        args.device = args.device or sec.get("device", "") or None
+        args.key = args.key or sec.get("key", "") or None
+        args.term = args.term or sec.get("term", "") or None
+        args.config_args = sec.get("args", "")
+
+    if args.device is None:
+        args.device = Console.default_device()
+    if args.term is None:
+        args.term = "True"
 
     if args.workdir:
         args.workdir = args.workdir.strip().strip("/") or None
@@ -1480,12 +2421,33 @@ def exec_args():
             console.terminal(code_page)
 
     if args.command == "create":
-        args.address = str_to_address_or_name(args.address)
+        memory = re.fullmatch(r"(X?RAM)\((.+)\)", args.address or "")
+        if memory:
+            form, name = memory.groups()
+            try:
+                value = ROM.parse_int(name)
+                shown = args.address
+            except ValueError:
+                if not args.sym:
+                    raise RuntimeError(
+                        f"{args.address}: {name} is not a number, and the ROM has no .sym file"
+                    )
+                try:
+                    value = Symbols(args.sym)[name]
+                except (KeyError, ValueError) as e:
+                    raise RuntimeError(f"{args.address}: {args.sym}: {e.args[0]}")
+                shown = f"{args.address}: {name} is {Symbols.text(value)}, which"
+            end = 0xFFFF if form == "RAM" else 0x1FFFF
+            if not 0 <= value <= end:
+                raise RuntimeError(f"{shown} is outside 0x0000-0x{end:X}")
+            args.address = value | 0x10000 if form == "XRAM" else value
+        else:
+            args.address = str_to_address_or_name(args.address)
         args.nmi = str_to_address(parser, args.nmi, "-n/--nmi")
         args.reset = str_to_address(parser, args.reset, "-r/--reset")
         args.irq = str_to_address(parser, args.irq, "-i/--irq")
         print(f"[{os.path.basename(__file__)}] Creating {args.out}")
-        rom = ROM()
+        rom = ROM(args.replace)
         if args.address is None:
             for vec_value, vec_flag in (
                 (args.nmi, "-n/--nmi"),
@@ -1496,11 +2458,11 @@ def exec_args():
                     parser.error(
                         f"argument {vec_flag}: 'file' requires a binary asset (-a)"
                     )
-            if args.nmi:
+            if args.nmi is not None:
                 rom.add_nmi_vector(args.nmi)
-            if args.reset:
+            if args.reset is not None:
                 rom.add_reset_vector(args.reset)
-            if args.irq:
+            if args.irq is not None:
                 rom.add_irq_vector(args.irq)
             extras_start = 0
         else:
@@ -1522,84 +2484,23 @@ def exec_args():
         for file in args.filename[extras_start:]:
             print(f"[{os.path.basename(__file__)}] Adding ROM asset {file}")
             rom.add_rom_file(file)
-        with open(args.out, "wb+") as file:
-            file.write(f"#!{SCRIPT_NAME}\r\n".encode("ascii"))
-            # Build null asset (memory chunks blob)
-            chunks = b""
-            addr, data = rom.next_rom_data(0)
-            while data is not None:
-                header = f"${addr:04X} ${len(data):03X} ${binascii.crc32(data):08X}\r\n"
-                chunks += header.encode("ascii") + bytes(data)
-                addr += len(data)
-                addr, data = rom.next_rom_data(addr)
-            if chunks:
-                file.write(
-                    f"#>${len(chunks):08X} ${binascii.crc32(chunks):08X}\r\n".encode(
-                        "ascii"
-                    )
-                )
-                file.write(chunks)
-            # Write named assets
-            for asset_name, asset_data in rom.assets:
-                file.write(
-                    f"#>${len(asset_data):08X} ${binascii.crc32(asset_data):08X} {asset_name}\r\n".encode(
-                        "ascii"
-                    )
-                )
-                file.write(asset_data)
+        rom.write(args.out)
 
-    if args.command == "emu":
-        # `emu` exists to launch the emulator as the IDE's debug adapter, which
-        # always passes the project config (for the emulator path and --ini), so
-        # an invocation without one is a misconfiguration.
-        if not args.config:
-            raise RuntimeError(
-                "emu requires -c/--config <file> with an 'emulator' path."
-            )
-        config_hint = f" in {args.config}"
-        emulator = getattr(args, "emulator", "")
-        if not emulator:
-            raise RuntimeError(
-                f"No emulator configured — set 'emulator'{config_hint} "
-                f"to the rp6502-emu executable path."
-            )
-        emulator = os.path.expanduser(os.path.expandvars(emulator))
-        # A macOS .app is a directory; run its inner executable.
-        if platform.system() == "Darwin" and emulator.rstrip("/").endswith(".app"):
-            emulator = os.path.join(
-                emulator.rstrip("/"), "Contents", "MacOS", "rp6502-emu"
-            )
-        # An explicit path (with a separator) must exist; a bare name is resolved
-        # against PATH so we can report "not found on PATH" precisely (rather than
-        # a misleading errno from execvp on non-executable PATH entries).
-        has_sep = os.sep in emulator or (os.altsep and os.altsep in emulator)
-        if has_sep:
-            if not os.path.isfile(emulator):
-                raise FileNotFoundError(
-                    f"Emulator '{emulator}' not found — fix 'emulator'{config_hint}."
-                )
-        else:
-            resolved = shutil.which(emulator)
-            if resolved is None:
-                raise FileNotFoundError(
-                    f"Emulator '{emulator}' not found on PATH — fix 'emulator'{config_hint}."
-                )
-            emulator = resolved
-        cmd = [emulator, "--dap", "--ini", args.config]
-        # Config args ride the emulator command line as the ROM's argv;
-        # a launch request that carries its own args overrides them there.
-        rom_args = config_rom_args()
-        if rom_args:
-            cmd += ["--"] + rom_args
-        # Status to stderr only: stdout carries the lldb-dap DAP stream.
-        print(f"[{SCRIPT_FILE}] Launching {emulator}", file=sys.stderr)
-        try:
-            if os.name == "nt":
-                sys.exit(subprocess.Popen(cmd).wait())
-            os.execvp(cmd[0], cmd)
-        except OSError as e:
-            # Backstop for exec failures on a path shutil.which deemed runnable.
-            raise RuntimeError(f"Cannot run emulator '{emulator}'{config_hint}: {e}")
+    if args.command == "sym":
+        errors = Symbols.build(
+            args.filename[0],
+            args.out,
+            args.commands,
+            args.objects,
+            args.work,
+            args.align,
+            args.root,
+        )
+        # Raw lines, without the [rp6502.py] prefix, so IDEs read file:line.
+        for line in errors:
+            print(line, file=sys.stderr)
+        if errors:
+            sys.exit(1)
 
 
 # This file may be included or run like a program.
@@ -1610,15 +2511,6 @@ if __name__ == "__main__":
     try:
         exec_args()
     except Exception as e:
-        # On an emu launch we are the IDE's debug adapter.
-        if Emulator.launching:
-            print(f"[{SCRIPT_FILE}] {e}", file=sys.stderr)
-            if not sys.stdin.isatty():
-                try:
-                    Emulator.send_dap_error(f"{e}")
-                except Exception:
-                    pass  # Best effort
-            sys.exit(1)
         # Exceptions to show in VS Code output instead of Python debugger.
         if not isinstance(
             e,
@@ -1626,6 +2518,7 @@ if __name__ == "__main__":
                 ROMException,
                 FileNotFoundError,
                 TimeoutError,
+                socket.timeout,
                 RuntimeError,
                 ConnectionError,
                 socket.gaierror,

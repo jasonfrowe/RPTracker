@@ -1,20 +1,16 @@
 #include "midi.h"
+#include "sequencer.h"
 #include <rp6502.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <stdio.h>
 
 // MIDI note entry from a USB MIDI keyboard on MIDI0: in RAW mode.
 // The device delivers plain wire MIDI bytes: channel voice messages
 // (with running status), system common, single-byte real-time messages
 // that may appear anywhere, and System Exclusive. There are no delta times.
 
-#define MIDI_DEBUG 0
-
 #define MIDI_DEVICE "MIDI0:"
 #define MIDI_RETRY_FRAMES 60 // retry open once per second at 60 fps
-
-static bool midi_off_pending = false;
 
 static int midi_fd = -1;
 static uint8_t midi_retry = MIDI_RETRY_FRAMES;
@@ -63,28 +59,16 @@ static void midi_handle_message(void)
         // Note On: velocity > 0. Note number 0 is the "none" sentinel
         // and is ignored.
         if (midi_data[0]) {
-#if MIDI_DEBUG
-            printf("[on %02X %02X]", midi_data[0], midi_data[1]);
-#endif
             midi_process_note_on(chan, midi_data[0], midi_data[1]);
         }
     } else if (kind == 0x80 || kind == 0x90) {
         // Note Off: 0x80, or 0x90 with velocity 0.
-#if MIDI_DEBUG
-        printf("[off %02X]", midi_data[0]);
-#endif
         midi_process_note_off(chan, midi_data[0]);
     } else if (kind == 0xB0) {
         // CC Change
-#if MIDI_DEBUG
-        printf("[cc %02X %02X]", midi_data[0], midi_data[1]);
-#endif
         midi_process_cc(chan, midi_data[0], midi_data[1]);
     } else if (kind == 0xC0) {
         // Program Change
-#if MIDI_DEBUG
-        printf("[pc %02X]", midi_data[0]);
-#endif
         midi_process_program_change(chan, midi_data[0]);
     } else if (kind == 0xE0) {
         // Pitch Bend LSB is midi_data[0], MSB is midi_data[1]
@@ -150,27 +134,21 @@ void midi_task(void)
             return;
         midi_status = 0;
         midi_have = 0;
-#if MIDI_DEBUG
-        printf("[midi open]\n");
-#endif
     }
 
-    n = read_xstack(buf, sizeof(buf), midi_fd);
-    if (n < 0) {
-#if MIDI_DEBUG
-        printf("[midi err]\n");
-#endif
-        close(midi_fd);
-        midi_fd = -1;
-        midi_retry = 0;
-        midi_status = 0;
-        midi_have = 0;
-        return;
-    }
-#if MIDI_DEBUG
-    for (int i = 0; i < n; i++)
-        printf(" %02X", buf[i]);
-#endif
-    for (int i = 0; i < n; i++)
-        midi_parse_byte(buf[i]);
+    // A frame of a full MIDI cable is 52 bytes, and a late frame may have more
+    do {
+        n = read_xstack(buf, sizeof(buf), midi_fd);
+        if (n < 0) {
+            close(midi_fd);
+            midi_fd = -1;
+            midi_retry = 0;
+            midi_status = 0;
+            midi_have = 0;
+            return;
+        }
+        for (int i = 0; i < n; i++)
+            midi_parse_byte(buf[i]);
+        seq_poll();
+    } while (n == sizeof(buf));
 }

@@ -1,365 +1,165 @@
+#include <rp6502.h>
+#include <string.h>
 #include "screen.h"
 #include "constants.h"
-#include "input.h"
-#include <rp6502.h>
-#include "usb_hid_keys.h"
-#include <stdio.h>
 #include "instruments.h"
 #include "player.h"
+#include "sequencer.h"
 #include "song.h"
 
-// Peak meter state (0-63)
-uint8_t ch_peaks[9] = {0,0,0,0,0,0,0,0,0};
+// Nothing here is drawn where it changes. The rest of the program says what has, and
+// screen_draw() draws it from the main loop a piece at a time. Every piece starts with
+// at(), which lets the music play first: so a whole page can change without it waiting.
 
-char message[MESSAGE_LENGTH + 1]; // Text message buffer (+1 for null terminator)
+uint8_t ch_peaks[9]; // 0-63
 
-// Tracker Cursor
 uint8_t cur_pattern = 0;
-uint8_t cur_row = 0;        // 0-31
-uint8_t cur_channel = 0;    // 0-8
-bool edit_mode = false;     // Are we recording?
-bool record_overwrite = false; // Overwrite (Replace) mode?
-uint8_t last_p_row = 255; // < and > symbols 
+uint8_t cur_row = 0;
+uint8_t cur_channel = 0;
+bool edit_mode = false;
+bool record_overwrite = false;
 
-void write_cell(uint8_t pat, uint8_t row, uint8_t chan, PatternCell *cell) {
-    // 1. Point to the start of the 5-byte cell in XRAM
-    RIA.addr0 = get_pattern_xram_addr(pat, row, chan);
-    RIA.step0 = 1;
+enum { DIRTY_FRAME = 1, DIRTY_VALUES = 2, DIRTY_OPERATORS = 4, DIRTY_ORDER = 8, DIRTY_HEADERS = 16, DIRTY_DIALOG = 32, DIRTY_MESSAGE = 64 };
+static uint8_t dirty;
+static bool row_dirty[32];
+static const char* message = "";
+static uint8_t message_time;
 
-    // 2. Write the three 8-bit fields
-    RIA.rw0 = cell->note;
-    RIA.rw0 = cell->inst;
-    RIA.rw0 = cell->vol;
+#define NO_ROW 255
 
-    // 3. Write the 16-bit effect as two 8-bit chunks
-    // We write Low Byte then High Byte (Standard 6502 Little-Endian)
-    RIA.rw0 = (uint8_t)(cell->effect & 0x00FF);
-    RIA.rw0 = (uint8_t)(cell->effect >> 8);
+static uint16_t text_addr(uint8_t x, uint8_t y) {
+    return TEXT_ADDR + (y * 80U + x) * 3;
 }
 
-void read_cell(uint8_t pat, uint8_t row, uint8_t chan, PatternCell *cell) {
-    RIA.addr0 = get_pattern_xram_addr(pat, row, chan);
-    RIA.step0 = 1;
-    cell->note = RIA.rw0;
-    cell->inst = RIA.rw0;
-    cell->vol = RIA.rw0;
-    // 16-bit effect
-    uint8_t lo = RIA.rw0;
-    uint8_t hi = RIA.rw0;
-    cell->effect = (uint16_t)((hi << 8) | lo);
+static void at(uint16_t addr, int8_t step) {
+    seq_poll();
+    RIA.addr0 = addr;
+    RIA.step0 = step;
 }
 
-const char* const note_names[] = {
+static void put(char c, uint8_t fg, uint8_t bg) {
+    RIA.rw0 = c;
+    RIA.rw0 = fg;
+    RIA.rw0 = bg;
+}
+
+void write_cell(uint8_t pat, uint8_t row, uint8_t chan, const PatternCell* cell) {
+    xram0_write(get_pattern_xram_addr(pat, row, chan), cell, sizeof(*cell));
+}
+
+void read_cell(uint8_t pat, uint8_t row, uint8_t chan, PatternCell* cell) {
+    xram0_read(cell, get_pattern_xram_addr(pat, row, chan), sizeof(*cell));
+}
+
+static const char note_names[12][3] = {
     "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-"
 };
+static const char hex_chars[] = "0123456789ABCDEF";
 
-// Change colors of a range of characters on a specific screen row
-void set_text_color(uint8_t x, uint8_t y, uint8_t len, uint8_t fg, uint8_t bg) {
-    uint16_t addr = text_message_addr + (y * 80 + x) * 3;
-    RIA.addr0 = addr;
+static void draw_string(uint8_t x, uint8_t y, const char* s, uint8_t fg, uint8_t bg) {
+    at(text_addr(x, y), 1);
+    while (*s) put(*s++, fg, bg);
+}
+
+static void set_text_color(uint8_t x, uint8_t y, uint8_t len, uint8_t fg) {
+    at(text_addr(x, y) + 1, 3);
+    while (len--) RIA.rw0 = fg;
+}
+
+static void put_hex(uint8_t val, uint8_t fg, uint8_t bg) {
+    put(hex_chars[val >> 4], fg, bg);
+    put(hex_chars[val & 0x0F], fg, bg);
+}
+
+static void draw_hex_byte(uint16_t addr, uint8_t val) {
+    at(addr, 1);
+    put_hex(val, HUD_COL_WHITE, HUD_COL_BG);
+}
+
+static void draw_decimal_byte(uint16_t addr, uint8_t val) {
+    at(addr, 1);
+    put('0' + val / 100, HUD_COL_WHITE, HUD_COL_BG);
+    put('0' + val / 10 % 10, HUD_COL_WHITE, HUD_COL_BG);
+    put('0' + val % 10, HUD_COL_WHITE, HUD_COL_BG);
+}
+
+// Where the playhead shows, if what plays is on the screen
+static uint8_t playhead(void) {
+    return !seq.is_playing || seq.pattern == cur_pattern ? seq.row : NO_ROW;
+}
+
+static void draw_row(uint8_t row) {
+    PatternCell cells[9];
+    seq_poll();
+    xram0_read(cells, get_pattern_xram_addr(cur_pattern, row, 0), sizeof(cells));
+
+    uint8_t bar = row % 4 == 0 ? HUD_COL_BAR : HUD_COL_BG;
+    if (row == cur_row) bar = edit_mode ? HUD_COL_EDIT_BAR : HUD_COL_PLAY_BAR;
+    bool head = row == playhead();
+
+    RIA.addr0 = text_addr(0, row + GRID_SCREEN_OFFSET);
     RIA.step0 = 1;
-    for (uint8_t i = 0; i < len; i++) {
-        RIA.addr0++;     // Skip Character byte
-        RIA.rw0 = fg;    // Write Foreground
-        RIA.rw0 = bg;    // Write Background
-    }
-}
+    put_hex(row, HUD_COL_CYAN, bar);
+    put(head ? '>' : ' ', HUD_COL_YELLOW, bar);
+    put('|', HUD_COL_WHITE, bar);
 
-void draw_note(uint16_t vga_addr, uint8_t midi_note) {
-    // const char* const names[] = {"C-","C#","D-","D#","E-","F-","F#","G-","G#","A-","A#","B-"};
-    RIA.addr0 = vga_addr;
-    RIA.step0 = 3;
-    
-    if (midi_note == 0) {
-        // Transparent symmetry: 3 spaces
-        RIA.rw0 = ' '; RIA.rw0 = ' '; RIA.rw0 = ' ';
-    } else if (midi_note == 255) {
-        // Note off
-        RIA.rw0 = '='; RIA.rw0 = '='; RIA.rw0 = '=';
-    } else {
-        uint8_t note = midi_note % 12;
-        uint8_t octave = (midi_note / 12) - 1;
-        RIA.rw0 = note_names[note][0];
-        RIA.rw0 = note_names[note][1];
-        RIA.rw0 = '0' + octave;
-    }
-}
-
-// Formatting helpers
-const char hex_chars[] = "0123456789ABCDEF";
-
-void draw_hex_byte(uint16_t vga_addr, uint8_t val) {
-    RIA.addr0 = vga_addr;
-    RIA.step0 = 3; 
-    RIA.rw0 = hex_chars[val >> 4];
-    RIA.rw0 = hex_chars[val & 0x0F];
-}
-
-void draw_hex_byte_coloured(uint16_t vga_addr, uint8_t val, uint8_t fg, uint8_t bg) {
-    RIA.addr0 = vga_addr;
-    RIA.step0 = 1; // Write every byte (Char, FG, BG)
-    
-    // First Digit
-    RIA.rw0 = hex_chars[val >> 4]; // Character
-    RIA.rw0 = fg;                  // Foreground
-    RIA.rw0 = bg;                  // Background
-    
-    // Second Digit
-    RIA.rw0 = hex_chars[val & 0x0F]; // Character
-    RIA.rw0 = fg;                    // Foreground
-    RIA.rw0 = bg;                    // Background
-}
-
-void draw_decimal_byte_coloured(uint16_t vga_addr, uint8_t val, uint8_t fg, uint8_t bg) {
-    RIA.addr0 = vga_addr;
-    RIA.step0 = 1; // Write every byte (Char, FG, BG)
-    
-    // Calculate decimal digits (hundreds, tens, ones)
-    uint8_t hundreds = val / 100;
-    uint8_t tens = (val / 10) % 10;
-    uint8_t ones = val % 10;
-    
-    // First Digit (hundreds)
-    RIA.rw0 = '0' + hundreds;
-    RIA.rw0 = fg;
-    RIA.rw0 = bg;
-    
-    // Second Digit (tens)
-    RIA.rw0 = '0' + tens;
-    RIA.rw0 = fg;
-    RIA.rw0 = bg;
-    
-    // Third Digit (ones)
-    RIA.rw0 = '0' + ones;
-    RIA.rw0 = fg;
-    RIA.rw0 = bg;
-}
-
-// pattern_row_idx: The row index in the pattern data (0-31)
-void render_row(uint8_t row_idx) {
-    PatternCell row_data[9];
-    uint8_t bg;
-
-    // 1. BUFFER THE DATA: Read the row from XRAM into 6502 internal RAM
-    // This prevents read_cell from clobbering RIA.addr0 during drawing.
     for (uint8_t ch = 0; ch < 9; ch++) {
-        read_cell(cur_pattern, row_idx, ch, &row_data[ch]);
-    }
+        const PatternCell* cell = &cells[ch];
+        uint8_t bg = bar;
+        if (row == cur_row && ch == cur_channel) bg = edit_mode ? HUD_COL_EDIT_CELL : HUD_COL_PLAY_CELL;
 
-    // 2. SETUP VGA DRAWING
-    uint8_t screen_y = row_idx + GRID_SCREEN_OFFSET;
-    uint16_t vga_ptr = text_message_addr + (screen_y * 80 * 3);
-    
-    bg = (row_idx % 4 == 0) ? HUD_COL_BAR : HUD_COL_BG;
-
-    RIA.addr0 = vga_ptr;
-    RIA.step0 = 1;
-
-    // 3. DRAW ROW HEADER (4 chars: "00 |")
-    RIA.rw0 = hex_chars[row_idx >> 4]; RIA.rw0 = HUD_COL_CYAN;  RIA.rw0 = bg;
-    RIA.rw0 = hex_chars[row_idx & 0x0F]; RIA.rw0 = HUD_COL_CYAN;  RIA.rw0 = bg;
-    RIA.rw0 = ' ';                       RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-    RIA.rw0 = '|';                       RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-
-    // 4. DRAW CHANNELS (9 channels * 8 chars/ch = 72 chars)
-    for (uint8_t ch = 0; ch < 9; ch++) {
-        PatternCell *cell = &row_data[ch];
-
-        // Note (3 chars)
-        if (cell->note == 0 && cell->effect == 0) {
-            // Empty cell: show all dots
-            for(int i=0; i<3; i++) { RIA.rw0 = '.'; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg; }
-            for(int i=0; i<2; i++) { RIA.rw0 = '.'; RIA.rw0 = HUD_COL_DPURPLE; RIA.rw0 = bg; }
-            for(int i=0; i<2; i++) { RIA.rw0 = '.'; RIA.rw0 = HUD_COL_SAGEGREEN; RIA.rw0 = bg; }
-        } else {
-            // Cell has note or effect: show content
-            
-            // Note part (3 chars)
-            if (cell->note == 0) {
-                // No note but has effect: show dots for note
-                for(int i=0; i<3; i++) { RIA.rw0 = '.'; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg; }
-            } else if (cell->note == 255) {
-                // Note off
-                RIA.rw0 = '='; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-                RIA.rw0 = '='; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-                RIA.rw0 = '='; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-            } else {
-                // Normal note
-                uint8_t n = cell->note % 12;
-                uint8_t oct = (cell->note / 12) - 1;
-                RIA.rw0 = note_names[n][0]; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-                RIA.rw0 = note_names[n][1]; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-                RIA.rw0 = '0' + oct;   RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
-            }
-
-            if (!effect_view_mode) {
-                // Instrument (2 chars: Magenta)
-                RIA.rw0 = hex_chars[cell->inst >> 4];   RIA.rw0 = HUD_COL_DPURPLE; RIA.rw0 = bg;
-                RIA.rw0 = hex_chars[cell->inst & 0x0F]; RIA.rw0 = HUD_COL_DPURPLE; RIA.rw0 = bg;
-
-                // Volume (2 chars: Green)
-                RIA.rw0 = hex_chars[cell->vol >> 4];    RIA.rw0 = HUD_COL_SAGEGREEN;   RIA.rw0 = bg;
-                RIA.rw0 = hex_chars[cell->vol & 0x0F];  RIA.rw0 = HUD_COL_SAGEGREEN;   RIA.rw0 = bg;
-            } else {
-                // Effect (4 chars: Yellow/Orange/Cyan/Cyan)
-                RIA.rw0 = hex_chars[(cell->effect >> 12) & 0x0F]; RIA.rw0 = HUD_COL_YELLOW; RIA.rw0 = bg;
-                RIA.rw0 = hex_chars[(cell->effect >> 8) & 0x0F];  RIA.rw0 = HUD_COL_ORANGE; RIA.rw0 = bg;
-                RIA.rw0 = hex_chars[(cell->effect >> 4) & 0x0F];  RIA.rw0 = HUD_COL_CYAN; RIA.rw0 = bg;
-                RIA.rw0 = hex_chars[cell->effect & 0x0F];         RIA.rw0 = HUD_COL_CYAN; RIA.rw0 = bg;
-            }
+        char a = '.', b = '.', c = '.';
+        if (cell->note == 255) {
+            a = b = c = '=';
+        } else if (cell->note) {
+            uint8_t n = cell->note, octave = '0' - 1;
+            while (n >= 12) { n -= 12; octave++; }
+            a = note_names[n][0];
+            b = note_names[n][1];
+            c = octave;
         }
+        put(a, HUD_COL_WHITE, bg);
+        put(b, HUD_COL_WHITE, bg);
+        put(c, HUD_COL_WHITE, bg);
 
-        // Divider (1 char)
-        RIA.rw0 = '|'; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = bg;
+        if (!cell->note && !cell->effect) {
+            put('.', HUD_COL_DPURPLE, bg);
+            put('.', HUD_COL_DPURPLE, bg);
+            put('.', HUD_COL_SAGEGREEN, bg);
+            put('.', HUD_COL_SAGEGREEN, bg);
+        } else if (effect_view_mode) {
+            uint8_t hi = cell->effect >> 8;
+            put(hex_chars[hi >> 4], HUD_COL_YELLOW, bg);
+            put(hex_chars[hi & 0x0F], HUD_COL_ORANGE, bg);
+            put_hex((uint8_t)cell->effect, HUD_COL_CYAN, bg);
+        } else {
+            put_hex(cell->inst, HUD_COL_DPURPLE, bg);
+            put_hex(cell->vol, HUD_COL_SAGEGREEN, bg);
+        }
+        put('|', HUD_COL_WHITE, bar);
     }
 
-    // This wipes the "trailing" blue from the highlight bar.
-    for (uint8_t i = 0; i < 4; i++) {
-        RIA.rw0 = ' ';             // Space character
-        RIA.rw0 = HUD_COL_WHITE;   // Foreground color doesn't matter for space
-        RIA.rw0 = bg;              // Restore Black or Grey background
-    }
+    put(' ', HUD_COL_WHITE, bar);
+    put(head ? '<' : ' ', HUD_COL_YELLOW, bar);
+    put(' ', HUD_COL_WHITE, bar);
+    put(' ', HUD_COL_WHITE, bar);
 }
 
-void render_grid(void) {
-    // We are showing 32 rows (0x00 to 0x1F)
-    for (uint8_t i = 0; i < 32; i++) {
-        render_row(i); // 'i' becomes 'pattern_row_idx' inside the function
-    }
+static void draw_headers(void) {
+    draw_string(0, 27, "RN |  CH 0 |  CH 1 |  CH 2 |  CH 3 |  CH 4 |  CH 5 |  CH 6 |  CH 7 |  CH 8 |",
+                HUD_COL_CYAN, HUD_COL_BG);
+    set_text_color(6 + cur_channel * 8, 27, 4, HUD_COL_YELLOW);
 }
 
-void set_row_color(uint8_t row_idx, uint8_t bg_color) {
-    // Point to the BG byte (3rd byte) of the first character in the row
-    uint16_t addr = text_message_addr + ((row_idx + 2) * 80 * 3) + 2;
-    RIA.addr0 = addr;
-    RIA.step0 = 3; // Jump to next BG byte
-    
-    for (uint8_t i = 0; i < 80; i++) {
-        RIA.rw0 = bg_color;
-    }
+static void draw_cpu_speed(void) {
+    uint16_t tenths = (uint16_t)ria_attr_get(RIA_ATTR_PHI2_KHZ) / 100;
+    char s[] = "0.0 MHz";
+    s[0] += tenths / 10;
+    s[2] += tenths % 10;
+    draw_string(55, 1, s, HUD_COL_WHITE, HUD_COL_BG);
 }
 
-void update_cursor_visuals(uint8_t old_row, uint8_t new_row, uint8_t old_ch, uint8_t new_ch) {
-    uint8_t old_y = old_row + GRID_SCREEN_OFFSET;
-    uint8_t new_y = new_row + GRID_SCREEN_OFFSET;
-    
-    // --- 1. DETERMINE COLORS BASED ON MODE ---
-    uint8_t bar_color, cell_color;
-    
-    if (edit_mode) {
-        bar_color = HUD_COL_EDIT_BAR;
-        cell_color = HUD_COL_EDIT_CELL;
-    } else {
-        bar_color = HUD_COL_PLAY_BAR;
-        cell_color = HUD_COL_PLAY_CELL;
-    }
-
-    // --- 2. CLEAN UP OLD ROW ---
-    render_row(old_row);
-
-    // --- 3. PAINT NEW ROW HIGHLIGHT ---
-    RIA.addr0 = text_message_addr + (new_y * 80 * 3) + 2; // Point to BG byte
-    RIA.step0 = 3; 
-    for (uint8_t i = 0; i < 80; i++) {
-        RIA.rw0 = bar_color;
-    }
-
-    // --- 4. PAINT ACTIVE CELL ---
-    // Only change background color, preserve text colors
-    uint8_t cell_x = 4 + (new_ch * 8);
-    uint16_t cell_addr = text_message_addr + (new_y * 80 + cell_x) * 3;
-    
-    // Point to first background byte (skip char + fg)
-    RIA.addr0 = cell_addr + 2;
-    RIA.step0 = 3; // Jump to next background byte
-    
-    // Change background for all 7 characters in the cell
-    for (uint8_t i = 0; i < 7; i++) {
-        RIA.rw0 = cell_color;  // Apply Red or Blue BG
-    }
-
-    // --- 5. HEADER SYNC (Row 27) ---
-    // Clear old
-    uint8_t old_hdr_x = 6 + (old_ch * 8);
-    uint16_t old_hdr_addr = text_message_addr + (27 * 80 + old_hdr_x) * 3 + 1;
-    RIA.addr0 = old_hdr_addr;
-    RIA.step0 = 3;
-    for(int i=0; i<4; i++) RIA.rw0 = HUD_COL_CYAN;
-
-    // Highlight new (Yellow on Black)
-    uint8_t new_hdr_x = 6 + (new_ch * 8);
-    uint16_t new_hdr_addr = text_message_addr + (27 * 80 + new_hdr_x) * 3 + 1;
-    RIA.addr0 = new_hdr_addr;
-    RIA.step0 = 3;
-    for(int i=0; i<4; i++) RIA.rw0 = HUD_COL_YELLOW;
-}
-
-void draw_string(uint8_t x, uint8_t y, const char* s, uint8_t fg, uint8_t bg) {
-    uint16_t addr = text_message_addr + (y * 80 + x) * 3;
-    RIA.addr0 = addr;
-    RIA.step0 = 1;
-    while (*s) {
-        RIA.rw0 = *s++;
-        RIA.rw0 = fg;
-        RIA.rw0 = bg;
-    }
-}
-
-void draw_headers() {
-    // Indices: 0123 45678901 23456789...
-    //          0        1         2         3         4         5         6         7         8
-    // Line Num 123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890
-    // Header:  RN |  CH 0 |  CH 1 |  CH 2 |  CH 3 |  CH 4 |  CH 5 |  CH 6 |  CH 7 |  CH 8 |
-
-    draw_string(0, 27, "RN |  CH 0 |  CH 1 |  CH 2 |  CH 3 |  CH 4 |  CH 5 |  CH 6 |  CH 7 |  CH 8 |", 
-                    HUD_COL_CYAN, HUD_COL_BG);
-}
-
-void clear_top_ui() {
-    RIA.addr0 = text_message_addr;
-    RIA.step0 = 1;
-    // Clear only the top 27 rows
-    for (uint16_t i = 0; i < (GRID_SCREEN_OFFSET * 80); i++) {
-        RIA.rw0 = ' ';
-        RIA.rw0 = HUD_COL_WHITE;
-        RIA.rw0 = HUD_COL_BG;
-    }
-}
-
-void update_cpu_speed_display(void) {
-    // 1. Get the real measured speed in kHz
-    int khz = phi2();
-
-    // 2. Extract digits
-    // Example: 8125 kHz
-    uint8_t mhz_tens   = (khz / 10000) % 10; // Usually 0
-    uint8_t mhz_ones   = (khz / 1000) % 10;  // 8
-    uint8_t mhz_tenths = (khz % 1000) / 100; // 1 (The .X part)
-
-    // 3. Point to the "CPU: " value position on Row 19
-    // Column 60 is where the number starts
-    uint16_t vga_ptr = text_message_addr + (1 * 80 + 54) * 3;
-    RIA.addr0 = vga_ptr;
-    RIA.step0 = 3; // We skip color bytes to keep whatever colors draw_ui_dashboard set
-
-    // 4. Write characters
-    // Tens digit (only show if > 0, otherwise space)
-    if (mhz_tens > 0) {
-        RIA.rw0 = '0' + mhz_tens;
-    } else {
-        RIA.rw0 = ' '; 
-    }
-
-    RIA.rw0 = '0' + mhz_ones;   // Whole MHz
-    RIA.rw0 = '.';              // Decimal
-    RIA.rw0 = '0' + mhz_tenths; // Tenths
-    RIA.rw0 = ' ';              // Space
-    RIA.rw0 = 'M';
-    RIA.rw0 = 'H';
-    RIA.rw0 = 'z';
-}
-
-void draw_ui_dashboard(void) {
+static void draw_ui_dashboard(void) {
     const char* h_line = "+------------------------------------------------------------------------------+";
     const char* h_short = "+-------------------------+-------------------------+";
 
@@ -394,31 +194,21 @@ void draw_ui_dashboard(void) {
 
     for(uint8_t i=20; i<26; i++) {
         draw_string(0, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        // draw_string(63, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
         draw_string(79, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
     }
     draw_string(0, 26, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
 
     // 2. Static Labels (Rows 1-4)
-    draw_string(2, 1, "RP6502 TRACKER v0.9  [ FILE: ", HUD_COL_WHITE, HUD_COL_BG);
-    // Draw the actual filename in a distinct color (Cyan looks good here)
-    draw_string(31, 1, active_filename, HUD_COL_CYAN, HUD_COL_BG);
-    // Close the bracket
-    // Note: Column 31 + 12 (max filename) = 43. 
+    draw_string(2, 1, "RP6502 TRACKER v0.95 [ FILE: ", HUD_COL_WHITE, HUD_COL_BG);
+    char name[14];
+    strncpy(name, base_name(active_filename), 13);
+    name[13] = '\0';
+    draw_string(31, 1, name, HUD_COL_CYAN, HUD_COL_BG);
     draw_string(31 + 13, 1, " ]", HUD_COL_WHITE, HUD_COL_BG);
-    
-    
-    // draw_string(61, 1, "BPM: 150  TKS: 00", HUD_COL_CYAN, HUD_COL_BG);
-    // draw_string(47, 1, "[ SYSTEM ]", HUD_COL_YELLOW, HUD_COL_BG);
-    draw_string(50, 1, "CPU: ", HUD_COL_WHITE, HUD_COL_BG);
-    update_cpu_speed_display();
-    #ifdef USE_NATIVE_OPL2
-        draw_string(65, 1, "OPL: NATIVE", HUD_COL_WHITE, HUD_COL_BG);
-    #else
-        draw_string(65, 1, "OPL: FPGA  ", HUD_COL_WHITE, HUD_COL_BG);
-    #endif
 
-    // draw_string(2, 3, "MODE: [       ]  OCT:    INS:    (                  )  VOL:    REC: ", HUD_COL_CYAN, HUD_COL_BG);
+    draw_string(50, 1, "CPU: ", HUD_COL_WHITE, HUD_COL_BG);
+    draw_cpu_speed();
+
     draw_string(2, 3, "MODE:[       ] SEQ:                                                REC: ", HUD_COL_CYAN, HUD_COL_BG);
     draw_string(2, 4, "EDIT PAT:                                                          SEQ: ", HUD_COL_CYAN, HUD_COL_BG);
     draw_string(2, 5, "MIDI POLY:                                                         LEN: ", HUD_COL_CYAN, HUD_COL_BG);
@@ -451,12 +241,6 @@ void draw_ui_dashboard(void) {
     draw_string(55, 8, "[ CHANNEL METERS ]", HUD_COL_YELLOW, HUD_COL_BG);
 
     // 4. Cheatsheet & System Info (New Space)
-    // draw_string(1, 20, "[ COMMAND CHEATSHEET ]", HUD_COL_YELLOW, HUD_COL_BG);
-    // draw_string(2, 21, "F1/F2: Octave  F3/F4: Ins   F5: Pick  F6: Play", HUD_COL_CYAN, HUD_COL_BG);
-    // draw_string(2, 22, "F8: Mode    F9/10: Pattern  F11/12: Sequence", HUD_COL_CYAN, HUD_COL_BG);
-    // draw_string(2, 23, "[ / ]: Vol  - / =: Transp.  Space: Record", HUD_COL_CYAN, HUD_COL_BG);
-    // draw_string(2, 24, "Ctrl+C: Copy Pat  Ctrl+V: Paste Pat", HUD_COL_CYAN, HUD_COL_BG);
-    // draw_string(2, 25, "Ctrl+S: Save  Ctrl+O: Load  Esc: Panic", HUD_COL_CYAN, HUD_COL_BG);
 
     // Row 20: Title
     draw_string(1, 20, "[ COMMAND CHEATSHEET ]", HUD_COL_YELLOW, HUD_COL_BG);
@@ -477,49 +261,44 @@ void draw_ui_dashboard(void) {
     // Highlight the KEYS in White
     for (uint8_t r = 21; r <= 25; r++) {
         // Col 1 Keys (starts at 12)
-        set_text_color(12, r, 5, HUD_COL_WHITE, HUD_COL_BG); 
+        set_text_color(12, r, 5, HUD_COL_WHITE); 
         // Col 2 Keys (starts at 32)
-        set_text_color(32, r, 8, HUD_COL_WHITE, HUD_COL_BG);
+        set_text_color(32, r, 8, HUD_COL_WHITE);
         // Col 3 Keys (starts at 53)
-        set_text_color(54, r, 8, HUD_COL_WHITE, HUD_COL_BG);
-        set_text_color(76, r, 3, HUD_COL_WHITE, HUD_COL_BG);
+        set_text_color(54, r, 8, HUD_COL_WHITE);
+        set_text_color(76, r, 3, HUD_COL_WHITE);
     }
     
 }
 
-void update_dashboard(void) {
-    const OPL_Patch* p = &active_patch;
-
+static void draw_status(void) {
     // --- Row 3: Brush Info ---
     // Mode: PATTERN (Green) or SONG (Yellow)
     draw_string(8, 3, is_song_mode ? "SONG   " : "PATTERN", is_song_mode ? HUD_COL_YELLOW : HUD_COL_GREEN, HUD_COL_BG);
     
     // Octave & Instrument ID
-    draw_hex_byte_coloured(text_message_addr + (8 * 80 + 46) * 3, current_octave, HUD_COL_WHITE, HUD_COL_BG);
-    draw_hex_byte_coloured(text_message_addr + (8 * 80 + 7) * 3, current_instrument, HUD_COL_WHITE, HUD_COL_BG);
+    draw_hex_byte(text_addr(46, 8), current_octave);
+    draw_hex_byte(text_addr(7, 8), current_instrument);
     
     // Instrument Name (Clear 18 chars, then draw)
     draw_string(11, 8, "                  ", HUD_COL_WHITE, HUD_COL_BG);
     draw_string(11, 8, patch_names[current_instrument], HUD_COL_WHITE, HUD_COL_BG);
     
     // Global Brush Volume (00-3F)
-    draw_hex_byte_coloured(text_message_addr + (8 * 80 + 37) * 3, current_volume, HUD_COL_WHITE, HUD_COL_BG);
+    draw_hex_byte(text_addr(37, 8), current_volume);
     
     // BPM Value (row 9, col 7-9) - Display in DECIMAL
-    draw_decimal_byte_coloured(text_message_addr + (9 * 80 + 7) * 3, seq.bpm, HUD_COL_WHITE, HUD_COL_BG);
+    draw_decimal_byte(text_addr(7, 9), seq.bpm);
     
     // Record State: ON (Red) or OFF (Green)
     draw_string(74, 3, edit_mode ? "ON " : "OFF", edit_mode ? HUD_COL_RED : HUD_COL_GREEN, HUD_COL_BG);
 
     // --- Row 4: Pattern & Sequence ---
     // The pattern currently being edited (F9/F10)
-    draw_hex_byte_coloured(text_message_addr + (4 * 80 + 12) * 3, cur_pattern, HUD_COL_WHITE, HUD_COL_BG);
-    
-    // The Playlist scrolling preview
-    update_order_display(); 
-    
+    draw_hex_byte(text_addr(12, 4), cur_pattern);
+        
     // Total Song Length and Sequencer Status
-    draw_hex_byte_coloured(text_message_addr + (5 * 80 + 74) * 3, (uint8_t)song_length, HUD_COL_WHITE, HUD_COL_BG);
+    draw_hex_byte(text_addr(74, 5), (uint8_t)song_length);
     draw_string(74, 4, seq.is_playing ? "PLAY" : "STOP", seq.is_playing ? HUD_COL_GREEN : HUD_COL_RED, HUD_COL_BG);
 
     // Follow Mode: ON (Green) or OFF (Red)
@@ -530,23 +309,26 @@ void update_dashboard(void) {
 
     // Record Method: APP (Cyan) or OVR (Magenta) (Row 6, col 7)
     draw_string(7, 6, record_overwrite ? "OVR" : "APP", record_overwrite ? HUD_COL_MAGENTA : HUD_COL_CYAN, HUD_COL_BG);
+}
 
+static void draw_operators(void) {
+    const OPL_Patch* p = &active_patch;
     // --- Row 8-12: Operator 1 (Modulator) ---
-    draw_hex_byte(text_message_addr + (13 * 80 + 15) * 3, p->m_ave);
-    draw_hex_byte(text_message_addr + (14 * 80 + 15) * 3, p->m_ksl);
-    draw_hex_byte(text_message_addr + (15 * 80 + 15) * 3, p->m_atdec);
-    draw_hex_byte(text_message_addr + (16 * 80 + 15) * 3, p->m_susrel);
-    draw_hex_byte(text_message_addr + (17 * 80 + 15) * 3, p->m_wave);
+    draw_hex_byte(text_addr(15, 13), p->m_ave);
+    draw_hex_byte(text_addr(15, 14), p->m_ksl);
+    draw_hex_byte(text_addr(15, 15), p->m_atdec);
+    draw_hex_byte(text_addr(15, 16), p->m_susrel);
+    draw_hex_byte(text_addr(15, 17), p->m_wave);
     
     // --- Row 8-12: Operator 2 (Carrier) ---
-    draw_hex_byte(text_message_addr + (13 * 80 + 42) * 3, p->c_ave);
-    draw_hex_byte(text_message_addr + (14 * 80 + 42) * 3, p->c_ksl);
-    draw_hex_byte(text_message_addr + (15 * 80 + 42) * 3, p->c_atdec);
-    draw_hex_byte(text_message_addr + (16 * 80 + 42) * 3, p->c_susrel);
-    draw_hex_byte(text_message_addr + (17 * 80 + 42) * 3, p->c_wave);
+    draw_hex_byte(text_addr(42, 13), p->c_ave);
+    draw_hex_byte(text_addr(42, 14), p->c_ksl);
+    draw_hex_byte(text_addr(42, 15), p->c_atdec);
+    draw_hex_byte(text_addr(42, 16), p->c_susrel);
+    draw_hex_byte(text_addr(42, 17), p->c_wave);
 
     // --- Row 13: Global FM Parameters ---
-    draw_hex_byte(text_message_addr + (18 * 80 + 15) * 3, p->feedback);
+    draw_hex_byte(text_addr(15, 18), p->feedback);
     
     // Connection type display (Bit 0 of Feedback register)
     bool additive = (p->feedback & 0x01);
@@ -554,91 +336,208 @@ void update_dashboard(void) {
                 HUD_COL_DPURPLE, HUD_COL_BG);
 }
 
-void draw_meter(uint8_t x, uint8_t y, uint8_t val) {
-    uint16_t addr = text_message_addr + (y * 80 + x) * 3;
-    RIA.addr0 = addr;
-    RIA.step0 = 1;
-    
-    uint8_t blocks = val / 6; // Map 0-63 volume to 0-10 blocks
-    
-    RIA.rw0 = '['; RIA.rw0 = HUD_COL_CYAN; RIA.rw0 = HUD_COL_BG;
-    for (uint8_t i = 0; i < 10; i++) {
-        RIA.rw0 = (i < blocks) ? '#' : '.';
-        RIA.rw0 = (i < blocks) ? HUD_COL_GREEN : HUD_COL_DARKGREY;
-        RIA.rw0 = HUD_COL_BG;
+// 64 slots, in 4 rows of 16
+static void draw_order(void) {
+    for (uint8_t y = 0; y < 4; y++) {
+        uint8_t slots[16];
+        seq_poll();
+        xram0_read(slots, ORDER_LIST_XRAM + y * 16, sizeof(slots));
+        RIA.addr0 = text_addr(21, 3 + y);
+        RIA.step0 = 1;
+        for (uint8_t x = 0; x < 16; x++) {
+            uint8_t i = y * 16 + x;
+            if (i >= song_length) {
+                put('.', HUD_COL_DARKGREY, HUD_COL_BG);
+                put('.', HUD_COL_DARKGREY, HUD_COL_BG);
+            } else if (i == cur_order_idx) {
+                put_hex(slots[x], HUD_COL_YELLOW, edit_mode ? HUD_COL_EDIT_CELL : HUD_COL_PLAY_CELL);
+            } else {
+                // What plays, if that's somewhere else
+                bool playing = seq.is_playing && is_song_mode && i == seq.order;
+                put_hex(slots[x], playing ? HUD_COL_GREEN : HUD_COL_WHITE, HUD_COL_BG);
+            }
+            put(' ', HUD_COL_WHITE, HUD_COL_BG);
+        }
     }
-    RIA.rw0 = ']'; RIA.rw0 = HUD_COL_CYAN; RIA.rw0 = HUD_COL_BG;
 }
 
+static void draw_dialog(void) {
+    const uint8_t x = 20, y = 10;
+    draw_string(x, y,     "+----------------------------------+", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(x, y + 1, is_saving ? "| SAVE AS (8.3 FORMAT):            |"
+                                    : "| LOAD FILE (8.3 FORMAT):          |", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(x, y + 2, "|                                  |", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(x, y + 3, "| [ENTER] CONFIRM    [ESC] CANCEL  |", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(x, y + 4, "+----------------------------------+", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_string(x + 2, y + 2, "                    ", HUD_COL_WHITE, HUD_COL_BG);
+    draw_string(x + 2, y + 2, dialog_buffer, HUD_COL_YELLOW, HUD_COL_BG);
+}
+
+static uint8_t meter_shown[9]; // Blocks, and one
+
+static void draw_message(void) {
+    draw_string(64, 1, "              ", HUD_COL_WHITE, HUD_COL_BG);
+    draw_string(64, 1, message, HUD_COL_YELLOW, HUD_COL_BG);
+}
+
+static void draw_frame(void) {
+    for (uint8_t y = 0; y < GRID_SCREEN_OFFSET; y++) {
+        at(text_addr(0, y), 1);
+        for (uint8_t x = 0; x < 80; x++) put(' ', HUD_COL_WHITE, HUD_COL_BG);
+    }
+    draw_ui_dashboard();
+    for (uint8_t i = 0; i < 9; i++) meter_shown[i] = 0;
+}
+
+// Every frame. The meters fall, and are drawn only where that shows
 void update_meters(void) {
     for (uint8_t i = 0; i < 9; i++) {
-        // Underflow protection: 1-frame decay
-        if (ch_peaks[i] > 1) ch_peaks[i]-=2; 
-        
-        // Label: CHx
-        draw_string(57, 10 + i, "CH", HUD_COL_CYAN, HUD_COL_BG);
-        uint16_t num_ptr = text_message_addr + ((10 + i) * 80 + 59) * 3;
-        RIA.addr0 = num_ptr;
-        RIA.step0 = 1;
-        RIA.rw0 = '0' + i; RIA.rw0 = HUD_COL_WHITE; RIA.rw0 = HUD_COL_BG;
-        
-        // Meter Bar: [##########]
-        draw_meter(61, 10 + i, ch_peaks[i]);
+        if (ch_peaks[i] > 1) ch_peaks[i] -= 2;
+        uint8_t blocks = ch_peaks[i] / 6;
+        if (meter_shown[i] == blocks + 1) continue;
+        meter_shown[i] = blocks + 1;
+        at(text_addr(57, 10 + i), 1);
+        put('C', HUD_COL_CYAN, HUD_COL_BG);
+        put('H', HUD_COL_CYAN, HUD_COL_BG);
+        put('0' + i, HUD_COL_WHITE, HUD_COL_BG);
+        put(' ', HUD_COL_WHITE, HUD_COL_BG);
+        put('[', HUD_COL_CYAN, HUD_COL_BG);
+        for (uint8_t b = 0; b < 10; b++) {
+            if (b < blocks) put('#', HUD_COL_GREEN, HUD_COL_BG);
+            else put('.', HUD_COL_DARKGREY, HUD_COL_BG);
+        }
+        put(']', HUD_COL_CYAN, HUD_COL_BG);
+    }
+    if (message_time && --message_time == 0) {
+        message = "";
+        dirty |= DIRTY_MESSAGE;
     }
 }
 
+void render_row(uint8_t row) {
+    row_dirty[row] = true;
+}
 
-void mark_playhead(uint8_t row_to_draw) {
-    static uint8_t last_drawn_row = 255;
-    
-    // 1. Clear previous markers if they moved
-    if (last_drawn_row != 255 && last_drawn_row != row_to_draw) {
-        uint8_t old_y = last_drawn_row + GRID_SCREEN_OFFSET;
-        
-        RIA.addr0 = text_message_addr + (old_y * 80 + 2) * 3;
-        RIA.step0 = 3; // Skip FG/BG
-        RIA.rw0 = ' '; 
-        
-        RIA.addr0 = text_message_addr + (old_y * 80 + 77) * 3;
-        RIA.step0 = 3;
-        RIA.rw0 = ' ';
-    }
+void render_grid(void) {
+    for (uint8_t i = 0; i < 32; i++) row_dirty[i] = true;
+}
 
-    // 2. Draw current markers
-    // We draw even if not playing so the user can see where it stopped.
-    uint8_t new_y = row_to_draw + GRID_SCREEN_OFFSET;
+void update_dashboard(void) {
+    dirty |= DIRTY_VALUES | DIRTY_OPERATORS | DIRTY_ORDER;
+}
 
-    // Left Marker (Column 2)
-    RIA.addr0 = text_message_addr + (new_y * 80 + 2) * 3;
-    RIA.step0 = 1; // Write Char and FG
-    RIA.rw0 = '>';
-    RIA.rw0 = HUD_COL_YELLOW;
-
-    // Right Marker (Column 77)
-    RIA.addr0 = text_message_addr + (new_y * 80 + 77) * 3;
-    RIA.step0 = 1;
-    RIA.rw0 = '<';
-    RIA.rw0 = HUD_COL_YELLOW;
-
-    last_drawn_row = row_to_draw;
+void update_dialog(void) {
+    dirty |= DIRTY_DIALOG;
 }
 
 void refresh_all_ui(void) {
-    clear_top_ui();      // Wipes rows 0-27 in XRAM
-    draw_ui_dashboard(); // Redraws the boxes, headers, and labels
-    update_dashboard();  // Redraws all current hex values and names
-    draw_headers();      // Redraws the grid headers (CH0, CH1, etc.)
-    render_grid();       // Redraws the 32-row pattern grid (Row 28-59)
-    update_cursor_visuals(cur_row, cur_row, cur_channel, cur_channel); // Restores cursor highlight
-    mark_playhead(play_row); // Restores playhead marker
+    dirty = 0xFF;
+    render_grid();
 }
 
 void draw_status_message(const char* msg) {
-    // Display status message at row 22, starting after "Inst    : F3/F4   Sequence  : F11/12   Vol/Effect : [ / ]   "
-    // Clear the area first (columns 63-79 on row 22)
-    draw_string(63, 22, "                ", HUD_COL_WHITE, HUD_COL_BG);
-    // Draw the message
-    draw_string(63, 22, msg, HUD_COL_YELLOW, HUD_COL_BG);
+    message = msg;
+    message_time = 180;
+    dirty |= DIRTY_MESSAGE;
 }
 
+// Follows the music and the cursor: what isn't as it was last time has to be drawn
+static void sync(void) {
+    static uint8_t row, channel, pattern, order, head, seq_order;
+    static bool edit, effects, playing;
 
+    if (seq.is_playing && is_follow_mode) {
+        cur_row = seq.row;
+        if (is_song_mode && (seq.order != seq_order || !playing)) {
+            cur_order_idx = seq.order;
+            cur_pattern = seq.pattern;
+        }
+    }
+
+    if (cur_pattern != pattern || effect_view_mode != effects) {
+        pattern = cur_pattern;
+        effects = effect_view_mode;
+        render_grid();
+        dirty |= DIRTY_VALUES;
+    }
+    if (cur_channel != channel) {
+        channel = cur_channel;
+        render_row(cur_row);
+        dirty |= DIRTY_HEADERS;
+    }
+    if (edit_mode != edit) {
+        edit = edit_mode;
+        render_row(cur_row);
+        dirty |= DIRTY_VALUES | DIRTY_ORDER;
+    }
+    if (cur_row != row) {
+        render_row(row);
+        row = cur_row;
+        render_row(row);
+    }
+    uint8_t now = playhead();
+    if (now != head) {
+        if (head != NO_ROW) render_row(head);
+        if (now != NO_ROW) render_row(now);
+        head = now;
+    }
+    if (seq.is_playing != playing) {
+        playing = seq.is_playing;
+        dirty |= DIRTY_VALUES | DIRTY_ORDER;
+    }
+    if (cur_order_idx != order || seq.order != seq_order) {
+        order = cur_order_idx;
+        seq_order = seq.order;
+        dirty |= DIRTY_ORDER;
+    }
+}
+
+static bool take(uint8_t bit) {
+    if (!(dirty & bit)) return false;
+    dirty &= ~bit;
+    return true;
+}
+
+void screen_draw(void) {
+    static uint8_t next;
+
+    sync();
+
+    if (take(DIRTY_FRAME)) draw_frame();
+    else if (row_dirty[cur_row]) { row_dirty[cur_row] = false; draw_row(cur_row); }
+    else if (take(DIRTY_HEADERS)) draw_headers();
+    else if (take(DIRTY_MESSAGE)) draw_message();
+    else if (take(DIRTY_ORDER)) draw_order();
+    else if (take(DIRTY_VALUES)) draw_status();
+    else if (take(DIRTY_OPERATORS)) {
+        draw_operators();
+        if (is_dialog_active) dirty |= DIRTY_DIALOG; // It lies over them
+    }
+    else if (take(DIRTY_DIALOG)) { if (is_dialog_active) draw_dialog(); }
+    else {
+        for (uint8_t i = 0; i < 32; i++) {
+            uint8_t row = next;
+            next = (next + 1) & 31;
+            if (row_dirty[row]) {
+                row_dirty[row] = false;
+                draw_row(row);
+                return;
+            }
+        }
+        next = 0;
+    }
+}
+
+void init_graphics(void) {
+    xregn(1, 0, 0, 1, 3); // 640x480
+    static const struct {
+        bool x_wrap, y_wrap;
+        int16_t x_pos_px, y_pos_px, width_chars, height_chars;
+        uint16_t xram_data_ptr, xram_palette_ptr, xram_font_ptr;
+    } config = {false, false, 0, 0, MESSAGE_WIDTH, MESSAGE_HEIGHT, TEXT_ADDR, 0xFFFF, 0xFFFF};
+    _Static_assert(sizeof(config) == 16, "mode 1's configuration");
+    xram0_write(TEXT_CONFIG, &config, sizeof(config));
+    xram0_set(TEXT_ADDR, 0, MESSAGE_LENGTH * BYTES_PER_CHAR);
+    xregn(1, 0, 1, 4, 1, 3, TEXT_CONFIG, 2); // Text, 8-bit colours
+    refresh_all_ui();
+}

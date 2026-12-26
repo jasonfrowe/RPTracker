@@ -1,7 +1,7 @@
-# RPTracker (v0.9)
+# RPTracker (v0.95)
 ### A Native 6502 Music Tracker for the RP6502 (Picocomputer)
 
-**RPTracker** is a music composition tool designed for the [RP6502 Picocomputer](https://github.com/picocomputer). It features a 640x480 VGA interface and targets both the **Native RIA OPL2** emulation and the **FPGA OPL2** sound card. It provides a classic "tracker" workflow with modern high-resolution visual feedback.
+**RPTracker** is a music composition tool designed for the [RP6502 Picocomputer](https://github.com/picocomputer). It features a 640x480 VGA interface and plays through the RIA's built-in **OPL2**. It provides a classic "tracker" workflow with modern high-resolution visual feedback.
 
 ![Screen Shot](images/Tracker_screenshot.png)
 
@@ -19,16 +19,16 @@ These keys adjust the settings used when recording **new** notes.
 *   **F1 / F2**: Decrease / Increase global keyboard **Octave**.
 *   **F3 / F4**: Previous / Next **Instrument** (Wraps 00-FF).
 *   **[ / ]**: Decrease / Increase global **Volume** (Range 00-3F).
-*   **F5**: **Instrument Pick.** Samples the Note, Instrument, and Volume from the grid into your current Brush.
+*   **F5**: **Instrument Pick.** Samples the Instrument and Volume from the grid into your current Brush.
 
 ### 3. Transport & Navigation
 *   **Arrow Keys**: Navigate the 9-channel pattern grid.
-*   **ENTER**: **Play / Pause.** Starts playback from the current cursor position.
+*   **ENTER**: **Play / Pause.** Starts playback from the current cursor position (or, with Follow Mode off, from where it stopped).
 *   **SHIFT + ENTER**: **Stop & Reset.** Resets playback to the start of the pattern/song and silences all voices.
 *   **F6**: **Toggle Follow Mode.** 
     *   *ON (Green):* Grid follows the playhead.
-    *   *OFF (Red):* Grid stays put while music plays in the background.
-*   **F7 / SHIFT + F7**: **Increase / Decrease BPM.** Adjust the song tempo (60-240 BPM, default 125). Display updates in real-time on the dashboard.
+    *   *OFF (Red):* Grid stays put while music plays in the background. In Song Mode another pattern can be edited meanwhile; the slot that's playing is green in the sequence.
+*   **F7 / SHIFT + F7**: **Increase / Decrease BPM.** Hold to repeat. Adjusts the song tempo (60-240 BPM, default 150). Display updates in real-time on the dashboard.
 *   **ESC**: **Emergency Panic.** Immediate silence on all channels.
 
 ### 4. Editing & Grid Commands
@@ -55,8 +55,9 @@ These keys adjust the settings used when recording **new** notes.
 ### 6. Clipboard & Files
 *   **Ctrl + C**: **Copy** the current 32-row pattern to the internal RAM clipboard.
 *   **Ctrl + V**: **Paste** the clipboard into the current pattern (overwrites existing data).
-*   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v2) file.
-*   **Ctrl + O**: **Load Song.** Opens a dialog to load an `.RPT` file from USB.
+*   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v4) file. The music plays on.
+*   **Ctrl + O**: **Load Song.** Opens a dialog to load an `.RPT` file from USB (v2 to v4; `tools/convert_rpt12.py` converts v1).
+*   **Ctrl + E**: **Export** the whole song beside it as a `.BIN` of OPL2 register writes, for a game to play. Four bytes each: register, value, and the frames until the next one (16-bit, low byte first). It ends in `FF FF 00 00`, repeated up to a multiple of 512 bytes, and loops seamlessly.
 
 
 ## 🎛 MIDI Support
@@ -76,7 +77,7 @@ The knobs and transport pads on your MIDI keyboard map to the following tracker 
 
 | Control | MIDI CC / Msg | Action / Parameter Mapping | Range |
 | --- | --- | --- | --- |
-| **Encoder 1** | CC 74 | **Instrument Select** | `00` - `7F` (128 patches) |
+| **Encoder 1** | CC 74 | **Instrument Select** | `00` - `FF` (256 patches) |
 | **Encoder 2** | CC 71 | **Volume Limiter (Peak cap)** | `00` - `3F` (0 - 63) |
 | **Encoder 3** | CC 76 | **Tempo / BPM Adjust** | `60` - `240` BPM |
 | **Encoder 4** | CC 77 | **Feedback / Synth Type** | `00` - `0F` (OPL `$C0` reg) |
@@ -102,14 +103,20 @@ The knobs and transport pads on your MIDI keyboard map to the following tracker 
 ### 🥁 MIDI Pad Drum Kit (Channel 10)
 When playing on MIDI Channel 10 (typically Bank B of your pads), notes **G#1 through D#2** (MIDI notes 32–39) are automatically remapped to trigger a polyphonic OPL2 drum kit. The notes are played at standard fundamental pitch **C3 (48)** and recorded directly into the sequencer with their respective percussion instruments:
 
-* **Pad 1 (G#1 / 32)**: Acoustic Bass Drum (`169`)
-* **Pad 2 (A-1 / 33)**: Acoustic Snare (`172`)
-* **Pad 3 (A#1 / 34)**: Closed Hi-Hat (`176`)
+* **Pad 1 (G#1 / 32)**: Bass Drum (`253`)
+* **Pad 2 (A-1 / 33)**: Snare (`254`)
+* **Pad 3 (A#1 / 34)**: Closed Hi-Hat (`255`)
 * **Pad 4 (B-1 / 35)**: Open Hi-Hat (`180`)
-* **Pad 5 (C-2 / 36)**: Hand Clap (`173`)
-* **Pad 6 (C#2 / 37)**: Cowbell (`189`)
+* **Pad 5 (C-2 / 36)**: Hand Clap (`119`)
+* **Pad 6 (C#2 / 37)**: Cowbell (`173`)
 * **Pad 7 (D-2 / 38)**: Low Tom (`179`)
 * **Pad 8 (D#2 / 39)**: Crash Cymbal (`183`)
+
+---
+
+## ⏱ Timing
+
+A row is always **6 ticks**, and every effect counts in ticks, so effects stay locked to the rows at any tempo. At 150 BPM a tick is one 60 Hz frame. At other tempos rows and ticks fall on the nearest frame after they're due, and the difference is never lost: a song keeps its tempo for as long as it plays.
 
 ---
 
@@ -158,7 +165,7 @@ The Arpeggio engine retriggers the note on every cycle step to ensure a crisp, h
 
 *   **D (Depth)**: The interval in semitones (0-F). Used by styles 0, 1, B, F. Ignored by preset chord patterns.
 *   **T (Timing)**: The cycle speed (mapped to a Musical LUT):
-    *   `0-2`: High-speed "Buzz" (1-3 VSync frames)
+    *   `0-2`: High-speed "Buzz" (1-3 ticks)
     *   `3`: **1 Row** (6 ticks) - Standard rhythmic speed
     *   `7`: **2 Rows** (12 ticks)
     *   `B`: **4 Rows** (24 ticks - 1 Beat)
@@ -212,8 +219,8 @@ Volume Slide uses 8.8 fixed-point math to create perfectly smooth fades.
     *   `1`: **DOWN** - Decreases volume toward silence or target
     *   `2`: **TO TARGET** - Slides to the specific volume in T
     
-*   **D (Speed)**: Volume units to change per tick (1-F):
-    *   `1`: Very slow fade (1 unit per tick)
+*   **D (Speed)**: How fast (1-F). From full to silence takes 32 rows divided by D, at any tempo:
+    *   `1`: Very slow fade (32 rows)
     *   `2-4`: Slow fade (smooth, musical)
     *   `5-8`: Medium fade (noticeable change)
     *   `9-C`: Fast fade (dramatic effect)
@@ -225,14 +232,15 @@ Volume Slide uses 8.8 fixed-point math to create perfectly smooth fades.
     *   **Mode 2**: Exact target volume (0=silent, F=max)
 
 **Usage:**
-- `3020`: Fade up to max volume, 2 units per tick (smooth crescendo).
-- `3130`: Fade down to silence, 3 units per tick (smooth fade-out).
-- `3048`: Fade up to medium volume (8/15 = ~34/63), 4 units per tick.
-- `3218`: Fade to medium-low volume (8/15), 1 unit per tick (slow swell).
-- `310F`: Fast fade to max, 1 unit per tick.
+- `3020`: Fade up to max volume at speed 2 (smooth crescendo).
+- `3130`: Fade down to silence at speed 3 (smooth fade-out).
+- `3048`: Fade up to medium volume (8/15 = ~34/63) at speed 4.
+- `3218`: Fade to medium volume (8/15) at speed 1 (slow swell).
+- `30FF`: Fast fade to max.
 - `F000` or `0000`: Stop volume slide effect.
 
 **Notes:**
+- It starts from the row's volume if there's a note, and otherwise from the volume that's sounding.
 - Volume slide works independently with arpeggio and portamento effects.
 - The effect automatically stops when reaching the target volume.
 - Perfect for dynamic expression, drum envelopes, and atmospheric pads.
@@ -269,7 +277,7 @@ Vibrato adds expressive pitch oscillation to sustained notes. The effect is lock
 - `F000` or `0000`: Stop vibrato effect.
 
 **Notes:**
-- **Smooth Transition:** Uses `OPL_SetPitch_Fine` to prevent "clicking" or "beeping" during oscillation.
+- **Smooth Transition:** Only the pitch changes, which prevents "clicking" or "beeping" during oscillation.
 - **Mutually Exclusive:** Activating Vibrato disables any running Arpeggio or Portamento on that channel.
 - **Persistence:** Vibrato continues across empty rows (`0000`) until the note ends or is stopped via `F000`.
 
@@ -297,7 +305,7 @@ Perfect for drum programming, rhythmic patterns, and tight, punchy sequences.
 - `5001`: Extremely short note - percussive effect.
 
 **Notes:**
-- Works with all other effects.
+- The cut stops the channel's other effects too, so nothing strikes the note again.
 - Perfect for drum patterns and rhythmic sequences.
 - Combine with retrigger for stuttering effects.
 
@@ -306,10 +314,10 @@ Perfect for drum programming, rhythmic patterns, and tight, punchy sequences.
 ### ⏱️ Effect Command 6: Automatic Feedback Echo (6VDT)
 This effect creates a rhythmic, decaying series of echoes on the same channel. Unlike a standard delay, this engine triggers the original note immediately on the beat and then schedules "bounces" that fade away over time.
 
-**Format: `1 V D T`** (where 6 is the command ID)
+**Format: `6 V D T`**
 
 *   **V (Volume)**: The starting volume of the *first* echo (0-F). 
-    *   Each subsequent bounce automatically decays (drops by ~25%) until the volume hits zero.
+    *   Each subsequent bounce automatically decays (by 8 of 63, about 6 dB) until the volume hits zero.
 *   **D (Delay)**: The number of ticks between each bounce (1-F). 
     *   Lower values create a "buzz" or "slapback"; higher values create rhythmic "galloping" echoes.
 *   **T (Transpose)**: Pitch offset for the echoes in semitones (0-F). 
@@ -447,12 +455,14 @@ Creates infinite, scale-locked random melodies. The engine picks a random note f
     *   `3`: Major Pentatonic (Safe/Happy)
     *   `4`: Minor Pentatonic (Blues/Rock)
     *   `5`: Whole Tone (Dreamy)
+    *   `6`: Diminished
+    *   `7`: 5ths & Octaves
 *   **D (Depth)**: Range of the "wander" (1-F steps up the scale).
 *   **T (Timing)**: How often to pick a new note (mapped to Musical LUT).
 
 **Usage:**
 - `A372`: Fast "computer glitch" sounds in Major Pentatonic (Range: 7 notes).
-- `A4F7`: Slow, bluesy random background notes (Range: 2 octaves, Speed: 2 rows).
+- `A4F7`: Slow, bluesy random background notes (Range: 3 octaves, Speed: 2 rows).
 
 ---
 
@@ -479,7 +489,7 @@ Row 01: ... .. .. 8440  ← Add tremolo (pitch + volume oscillation)
 
 **Portamento + Volume Slide:**
 ```
-Row 00: C-3 00 3F 2046  ← Slide up 4 semitones
+Row 00: C-3 00 3F 2244  ← Slide up 4 semitones
 Row 02: ... .. .. 3020  ← Fade in while sliding
 ```
 
@@ -510,7 +520,7 @@ Row 04: ... .. .. 4420  ← Vibrato replaces arpeggio
 **Arpeggio ⟷ Portamento:**
 ```
 Row 00: C-3 00 3F 12C3  ← Arpeggio starts
-Row 04: ... .. .. 2046  ← Portamento replaces arpeggio
+Row 04: ... .. .. 2244  ← Portamento replaces arpeggio
 ```
 - Portamento kills arpeggio when activated.
 
@@ -518,9 +528,8 @@ Row 04: ... .. .. 2046  ← Portamento replaces arpeggio
 
 These effects restart the note, interrupting any running pitch-based effects:
 
-**Portamento** - Continuously retriggers as it steps through semitones
 **Fine Pitch (9XXX)** - Immediately retriggers on parse
-**Note Delay (6XXX)** - Retriggers when delay timer expires
+**Echo (6XXX)** - Strikes again with every bounce
 **Retrigger (7XXX)** - Explicitly designed to retrigger repeatedly
 
 **Example - Fine Pitch Interrupts Arpeggio:**
@@ -541,7 +550,8 @@ Row 05: C-3 00 3F 9002  ← New note with fine pitch
 1. **Effects persist across empty rows** until explicitly changed or stopped.
 2. **Use `F000` to stop all effects** on a channel.
 3. **Use `0000` on empty rows** to indicate "no change" (effects continue).
-4. **New note without effect** (`cmd == 0`) stops all effects except when specified.
+4. **New note without effect** (`0000`) stops all effects.
+5. **New note with an effect** starts that effect again from the note, even if the row before had the same one. An echo, cut, slide or portamento from before ends; an arpeggio, generator, vibrato, tremolo or retrigger goes on with the new note.
 
 **Example - Long-Running Effect:**
 ```
@@ -638,7 +648,7 @@ typedef struct {
 } OPL_Patch;
 ```
 
-Rebuild with `cmake --build build` after changes.
+Rebuild after changes. Songs keep a copy of all 256 patches from when they were first saved, with whatever the MIDI knobs changed.
 
 ---
 
@@ -650,7 +660,7 @@ The top 27 rows provide a real-time view of the synthesizer and sequencer state:
 *   **Sequence Row:** A horizontal view of your song structure (e.g., `00 00 01 02`). The active slot is highlighted in **Yellow**.
 *   **Operator Panels:** Shows the 11 raw OPL2 registers for the currently selected instrument (Modulator and Carrier).
 *   **Channel Meters:** Visual bars that react to note volume and decay over time.
-*   **System Panel:** Displays active hardware (Native OPL2 vs FPGA) and CPU speed.
+*   **Top Line:** The file, the CPU speed, and messages such as `SAVED` or `NOT FOUND`.
 
 ### The Grid (Bottom)
 The pattern grid starts at **Row 28**.
@@ -660,6 +670,18 @@ The pattern grid starts at **Row 28**.
     *   **Muted Purple:** Instrument IDs.
     *   **Sage Green:** Volume Levels.
     *   **Cyan:** Dividers and Row Numbers.
+
+## 🔨 Building
+
+With [llvm-mos](https://llvm-mos.org/) and CMake 3.28 or later:
+
+```
+cmake --preset llvm-mos/Release
+cmake --build --preset llvm-mos/Release
+python3 tests/run.py
+```
+
+The ROM is `build/llvm-mos/release/RPTracker/RPTracker.rp6502`, with an emulator beside it. To open a song with it: `rp6502-emu RPTracker.rp6502 -- DEMO.RPT`.
 
 ---
 *Created by Jason Rowe. Developed for the RP6502 Picocomputer Project.*
