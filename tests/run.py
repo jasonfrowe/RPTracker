@@ -19,6 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build/llvm-mos/release/RPTracker"
+sys.path.insert(0, str(ROOT / "tools"))
+import rpt2vgm  # noqa: E402
+
 ROM, EMU = BUILD / "RPTracker.rp6502", BUILD / "rp6502-emu"
 
 # Offsets in Voice (src/effects.h) and SequencerState (src/sequencer.h)
@@ -363,7 +366,7 @@ def not_a_song(t):
 
 
 def export(t):
-    """Played by its packets, the file is the song, to the frame: once with one pattern, and once with two"""
+    """Ctrl+E: every note on its frame, once with one pattern and once with two, and then the tracker still plays"""
     for order in ([0], [0, 1]):
         u = Tracker(t.dir, str(len(order)))
         s = Song(150, order)
@@ -372,21 +375,58 @@ def export(t):
                 s.put(r, 0, C4 + r % 5, pat=p)
         u.song(s).tap("lctrl", "e", then=400)("press enter").watch(20)
         f = u.frames()
-        data = (u.dir / "TEST.BIN").read_bytes()
-        assert len(data) % 512 == 0
-        at, on, regs = 0, [], {}
-        for reg, val, wait in struct.iter_unpack("<BBH", data):
-            if reg == 0xFF:
-                break
-            if reg == 0xB0 and val & 0x20:
-                on.append(at)
-            regs[reg] = val
-            at += wait
-        assert on == list(range(0, 192 * len(order), 6)), on
-        assert at == 192 * len(order), at
-        assert not any(regs.values())
-        # And then it plays again, on a chip that's been set up
+        data = (u.dir / "TEST.VGM").read_bytes()
+        got, start, end, _ = vgm_frames(data)
+        length = 192 * len(order)
+        assert len(got) == length and start == 0 and end == bytes([0, 0x20]) + bytes(254), (len(got), start)
+        want = [345, 365, 387, 410, 435]
+        assert all((x[0xA0] | (x[0xB0] & 3) << 8) == want[i // 6 % 32 % 5] and x[0xB0] & 0x20 for i, x in enumerate(got))
+        tag = data[0x14 + rpt2vgm.u32(data, 0x14):]
+        assert rpt2vgm.u32(data, 4) == len(data) - 4 and tag == rpt2vgm.gd3("TEST", ""), tag
+        # On a chip that's been set up
         assert f[-1].key() and f[-1].regs[1] == 0x20 and f[-1].regs[0x60] == 0xF1, f[-1].regs.hex()
+
+
+def vgm_frames(data):
+    """The registers after each frame of a VGM, and its loop's first frame"""
+    at, loop = 0x34 + struct.unpack_from("<I", data, 0x34)[0], struct.unpack_from("<I", data, 0x1C)[0]
+    regs, out, start, most, n = bytearray(256), [], None, 0, 0
+    while True:
+        if loop and at == 0x1C + loop:
+            start = len(out)
+        c = data[at]
+        if c == 0x5A:
+            regs[data[at + 1]] = data[at + 2]
+            at, n = at + 3, n + 1
+        elif c in (0x61, 0x62):
+            samples = 735 if c == 0x62 else data[at + 1] | data[at + 2] << 8
+            assert samples % 735 == 0, samples
+            out += [bytes(regs)] * (samples // 735)
+            at, most, n = at + (1 if c == 0x62 else 3), max(most, n), 0
+        else:
+            assert c == 0x66, hex(c)
+            return out, start, bytes(regs), max(most, n)
+
+
+def vgm(t):
+    """A VGM has in every frame what the tracker's chip has when it plays"""
+    s = Song(133, [0, 1])
+    for r, e in ((0, 0x1202), (4, 0x4480), (10, 0x8640), (14, 0x3140), (22, 0x6F40), (28, 0x5003)):
+        s.put(r, note=C4 + r, effect=e, inst=r).put(r, note=C4, effect=e, pat=1)
+    live = played(t, s, 420, True)
+    made = rpt2vgm.export(s.bytes(), BUILD)
+    length = rpt2vgm.u32(made, 0x18) // 735
+    got, start, end, most = vgm_frames(made)
+    assert length == len(got) == due(133, 6 * 64)[0] and start == 0, (length, len(got), start)
+    regs = [0x20, 0x23, 0x40, 0x43, 0x60, 0x63, 0x80, 0x83, 0xA0, 0xB0, 0xC0]
+    off = [(i, reg) for i, (a, b) in enumerate(zip(live, got)) for reg in regs if a.regs[reg] != b[reg]]
+    # A look may fall between a note and its vibrato, on the frame of a row
+    rows = set(due(133, *(6 * r for r in range(64))))
+    assert len(off) <= 8 and all(i in rows and reg == 0xA0 for i, reg in off), off
+    assert end == bytes([0, 0x20]) + bytes(254) and most <= 127, "the loop starts from a chip that's been reset"
+    assert rpt2vgm.u32(made, 0x20) == length * 735
+    once, _, end, _ = vgm_frames(rpt2vgm.finish(made, once=True))
+    assert len(once) == length + 120 and not any(end[0xB0 + c] & 0x20 for c in range(9)) and end[0x80]
 
 
 def keyboard(t):
@@ -421,7 +461,7 @@ TESTS |= {f"arp_{b}": arp(b) for b in (110, 150, 240)}
 TESTS |= {f"echo_{b}": echo(b) for b in (125, 150)}
 TESTS |= {f"vibrato_{n}": vibrato(i) for i, n in enumerate(("sine", "triangle", "square"))}
 TESTS |= {f.__name__: f for f in (busy, strum, cut, cut_arp, echo_again, retrigger, portamento, slide, slide_tempo, vibrato_off, tremolo, fine,
-                                  generator, stop, layers, save_load, not_a_song, export, keyboard, transpose, follow)}
+                                  generator, stop, layers, save_load, not_a_song, export, vgm, keyboard, transpose, follow)}
 TESTS |= {"demo": demo("DEMO", 12, [2, 3, 2, 5, 4, 5, 6, 7, 6, 7, 8, 9]), "chopper": demo("CHOPPER", 8, list(range(8)))}
 
 

@@ -8,7 +8,6 @@
 // Pitches are a MIDI note plus `fine`, in 1/32 semitones. Volumes are 0-63.
 
 void OPL_Init(void);
-void OPL_Clear(void);
 void OPL_Write(uint8_t reg, uint8_t data);
 void OPL_SetPatch(uint8_t channel, const OPL_Patch* patch, uint8_t volume);
 void OPL_SetVolume(uint8_t channel, uint8_t volume);

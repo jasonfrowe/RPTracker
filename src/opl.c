@@ -20,15 +20,12 @@ static bool holding;            // Key-ons wait, so that a row's notes start as 
 static uint8_t held[9];
 
 void OPL_Write(uint8_t reg, uint8_t data) {
+    if (shadow[reg] == data) return;
+    shadow[reg] = data;
     if (is_exporting) {
-        // Key-on and key-off always go in the file, for the sake of a retrigger
-        if (shadow[reg] == data && (reg < 0xB0 || reg > 0xB8)) return;
-        shadow[reg] = data;
         export_write(reg, data);
         return;
     }
-    if (shadow[reg] == data) return;
-    shadow[reg] = data;
     RIA.addr1 = OPL_ADDR + reg;
     RIA.rw1 = data;
 }
@@ -47,11 +44,6 @@ void OPL_Init(void) {
     for (uint8_t i = 0; i < 9; i++) write_force(0xB0 + i, 0);
     for (uint8_t i = 0x01; i <= 0xF5; i++) write_force(i, 0);
     OPL_Write(0x01, 0x20); // Enable Waveform Select
-}
-
-void OPL_Clear(void) {
-    OPL_ForgetPatches();
-    for (uint8_t i = 0x01; i <= 0xF5; i++) OPL_Write(i, 0);
 }
 
 static uint16_t note_to_freq(uint8_t note, int16_t fine) {

@@ -57,7 +57,18 @@ These keys adjust the settings used when recording **new** notes.
 *   **Ctrl + V**: **Paste** the clipboard into the current pattern (overwrites existing data).
 *   **Ctrl + S**: **Save Song.** Opens a dialog to save the song to USB as an `.RPT` (v4) file. The music plays on.
 *   **Ctrl + O**: **Load Song.** Opens a dialog to load an `.RPT` file from USB (v2 to v4; `tools/convert_rpt12.py` converts v1).
-*   **Ctrl + E**: **Export** the whole song beside it as a `.BIN` of OPL2 register writes, for a game to play. Four bytes each: register, value, and the frames until the next one (16-bit, low byte first). It ends in `FF FF 00 00`, repeated up to a multiple of 512 bytes, and loops seamlessly.
+*   **Ctrl + E**: **Export** the whole song beside it as a looping `.VGM` (YM3812), which VGM players and games can play. Up to 10 minutes.
+
+### 7. VGM Files on a PC or Mac
+`tools/rpt2vgm.py` does the same on the computer you build with, for one song or many. It runs the tracker in the emulator, so build that first:
+
+```
+tools/rpt2vgm.py music/DEMO.RPT          # music/DEMO.vgm, which loops
+tools/rpt2vgm.py *.RPT -o vgm            # several, into a folder
+tools/rpt2vgm.py SONG.RPT --once --title "My Song" --author "Me"
+```
+
+`--once` leaves out the loop, and lets the last notes ring.
 
 
 ## 🎛 MIDI Support

@@ -2,7 +2,7 @@
 
 ## State
 - v0.95, on the branch `tune-up`. SDK 0.46. Builds with the installed llvm-mos and with 23.5.0, the newest.
-- `tests/run.py`: 36, all passing in the emulator. **Nobody has heard it yet, and it hasn't run on hardware.**
+- `tests/run.py`: 37, all passing in the emulator. The user has listened: "this sounds much better".
 - README.md is the manual, CLAUDE.md how it's put together.
 
 ## This tune-up
@@ -20,6 +20,7 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 - **Files**: `DEMO` and `CHOPPER` loaded without their order lists, so pattern 0 played over and over. Saving says if it failed, and the music goes on meanwhile.
 - **Export**: a song of one pattern was empty, a file that couldn't be made hung the tracker, and the chip was left out of step after.
 - **MIDI**: a knob changed the instrument on all nine channels; now only where that instrument plays. Bend is 2 semitones, as the README says.
+- **Ctrl+E now writes a VGM** instead of the old `.BIN`, which the user no longer needs. `tools/rpt2vgm.py` does it for many songs at once.
 - **Follow off** lets another pattern be edited while the song plays. Alt+-/= transposes a column: it was in the README, but not in the code.
 - Moving the cursor no longer loads the brush's instrument into the channel it comes to: it changed what was playing there.
 - The FPGA build, the gamepad code (nothing used it) and the console messages are gone.

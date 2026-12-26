@@ -41,7 +41,8 @@ HANDOFF.md has the current state: keep it up to date. README.md is the manual, a
 ## Files
 - RPT4: `Header` in `song.c`, 256 patches × 11, patterns, order list (256). RPT3 has no patches, RPT2 no BPM. **`DEMO` and `CHOPPER` are RPT2s with only 32767
   bytes of patterns** (an old limit), so the loader works back from the file's end.
-- The export's format is in `export.h`. Other projects play these files: don't change it.
+- Ctrl+E writes a VGM (`export.c`), and only that. The other projects' `mkopl.py` takes 127 writes a frame, so only what changes is written, and the end puts the
+  chip back as it was at the loop's start. `tools/rpt2vgm.py` runs that export in the emulator, for many songs, and adds titles. Tests: `export`, `vgm`.
 
 ## Style
 - Comments say why, briefly. Follow the code around them.
