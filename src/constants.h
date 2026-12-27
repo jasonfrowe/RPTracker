@@ -47,6 +47,17 @@
 #define HUD_COL_CURSOR    12  // Bright Blue (Modern style)
 
     
+// --- The panels: quiet lines and labels, so that values stand out ---
+#define HUD_COL_LINE      240
+#define HUD_COL_LABEL     110  // Soft blue
+#define HUD_COL_HEAD      222  // Soft yellow
+#define HUD_COL_DIM       242  // What's off, or empty
+#define HUD_COL_STRIP     236  // Behind the title, the channels' names and the dialogs
+#define HUD_COL_STRIPE    235  // Every 4th row
+#define HUD_COL_ROW       66   // The other rows' numbers
+#define HUD_COL_INST      141
+#define HUD_COL_VOL       114
+
 // --- Edit Mode Colors ---
 #define HUD_COL_EDIT_BAR    88   // Deep Dark Red (The whole row)
 #define HUD_COL_EDIT_CELL   196  // Vivid Bright Red (The active cell)

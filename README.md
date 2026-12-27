@@ -26,18 +26,19 @@ These keys adjust the settings used when recording **new** notes.
 *   **ENTER**: **Play / Pause.** Starts playback from the current cursor position (or, with Follow Mode off, from where it stopped).
 *   **SHIFT + ENTER**: **Stop & Reset.** Resets playback to the start of the pattern/song and silences all voices.
 *   **F6**: **Toggle Follow Mode.** 
-    *   *ON (Green):* Grid follows the playhead.
-    *   *OFF (Red):* Grid stays put while music plays in the background. In Song Mode another pattern can be edited meanwhile; the slot that's playing is green in the sequence.
+    *   *ON:* Grid follows the playhead.
+    *   *OFF:* Grid stays put while music plays in the background. In Song Mode another pattern can be edited meanwhile; the slot that's playing is green in the sequence.
 *   **F7 / SHIFT + F7**: **Increase / Decrease BPM.** Hold to repeat. Adjusts the song tempo (60-240 BPM, default 150). Display updates in real-time on the dashboard.
+*   **F8**: **Pattern / Song Mode.** Plays the pattern on the screen over and over, or the whole sequence.
 *   **ESC**: **Emergency Panic.** Immediate silence on all channels. With a selection, while typing effects or in the instrument editor, it only leaves that.
 
 ### 4. Editing & Grid Commands
 *   **Spacebar**: Toggle **Record Mode** (ON/OFF).
-    *   *OFF (Blue Cursor / Green HUD):* Navigation only. Live keys play sounds for preview.
-    *   *ON (Red Cursor / Red HUD):* Recording active.
+    *   *OFF (blue cursor):* Navigation only. Live keys play sounds for preview.
+    *   *ON (red cursor, and REC ON in red at the top):* Recording active.
 *   **Ctrl + R**: Toggle **Append / Overwrite** recording method.
-    *   *APP (Cyan REC HUD):* Append / Overdub Mode. Keeps existing notes, recording new hits on top. Ideal for layering loops.
-    *   *OVR (Magenta REC HUD):* Tape-style Overwrite Mode. Erases existing note data on the active channel(s) as the playhead advances, replacing it with your live play.
+    *   *APPEND:* Append / Overdub Mode. Keeps existing notes, recording new hits on top. Ideal for layering loops.
+    *   *OVERWRITE:* Tape-style Overwrite Mode. Erases existing note data on the active channel(s) as the playhead advances, replacing it with your live play.
 *   **Ctrl + Z**: **Undo**, and **Ctrl + Y** (or Ctrl + SHIFT + Z): **Redo.** Hold to repeat. They cover notes, effects, blocks, the sequence, the song's length, the BPM and instruments, also when a MIDI knob changes them. A held key is one step, and so is a chord, or what's recorded in one pass of a pattern. The last 1024 changes of a cell or setting are kept: three whole patterns, or hundreds of small edits. Loading a song forgets them.
 *   **Backspace / Delete**: Clear the current cell (wipes Note, Ins, Vol, and Effect), or the selection.
 *   **Grave ( ` )**: Insert **Note Off** (`===`) and **Kill Effect** (`F000`).
@@ -116,7 +117,7 @@ RPTracker features USB MIDI keyboard input integration (e.g. Arturia MiniLab 3).
 ### 1. MIDI Playback Modes
 * **Channel-Mapped Mode (Default):** MIDI Channels 1–9 (`chan` 0–8) play directly on their corresponding tracker channels 0–8. This allows multitembral OPL playback and recording. Higher MIDI channels fallback to the active grid column.
 * **Polyphonic Mode:** Spread notes across multiple tracker channels dynamically.
-  * Toggle with **Ctrl + P**. Visual status is shown on the dashboard (`MIDI POLY: ON/OFF`).
+  * Toggle with **Ctrl + P**. Visual status is shown on the dashboard (`POLY ON/OFF`).
   * **Cyclical Round-Robin Allocation:** Spreads new notes across channels sequentially. This prevents newly pressed notes from immediately killing the release tail (envelope decay) of previously released notes.
   * **Note-Matching Retrigger:** If a note is struck again before its release tail ends, it is retriggered on the same OPL voice to prevent duplicate voices from consuming all channels.
   * **Chord Recording:** In record (`edit`) mode, you can play a chord, and notes are entered on the same row across different columns. The playhead row only advances to the next step when you release all keys of the chord (MIDI held note count drops to 0).
@@ -454,7 +455,7 @@ Tremolo adds volume oscillation to sustained notes, creating rhythmic pulsing an
 **Notes:**
 - **Independent Logic:** Tremolo can run simultaneously with Vibrato, Arpeggio, or Portamento.
 - **Safety:** Automatically clamps to OPL2 volume limits (0-63) to prevent audio glitches.
-- **Visuals:** The dashboard channel meters (`METERS`) will bounce in real-time with the tremolo effect.
+- **Visuals:** The dashboard channel meters (`LEVELS`) will bounce in real-time with the tremolo effect.
 
 ---
 
@@ -653,44 +654,29 @@ Each instrument is an **OPL_Patch** struct containing 11 registers that define t
 *   **SHIFT + F3/F4**: Change instrument of current cell only.
 *   **Instrument Range**: 0x00-0xFF (256 patches).
 
-### Key Instruments (Patches 0-15)
-*   **00-03**: Piano variations (Acoustic, Bright, Electric)
-*   **04**: Honky-tonk Piano
-*   **05-07**: Electric Piano variations (Rhodes, Chorus, Harpsichord)
-*   **08-11**: Chromatic Percussion (Celesta, Glockenspiel, Music Box, Vibraphone)
-*   **12-15**: Organ variations (Drawbar, Percussive, Rock, Church)
+### What's in the Bank
+Numbers are in hex, as on the screen. `00`-`7F` are in the order of General MIDI:
 
-### Notable Categories
-*   **16-23**: Guitars (Acoustic, Electric, Distortion, Harmonics)
-*   **24-31**: Bass (Acoustic, Finger, Pick, Fretless, Slap, Synth)
-*   **32-39**: Strings (Violin, Viola, Cello, Tremolo, Pizzicato, Harp)
-*   **40-47**: Ensemble (Strings, Brass, Synth)
-*   **48-55**: Brass (Trumpet, Trombone, Tuba, Horn, Saxophone)
-*   **56-63**: Reed (Clarinet, Oboe, Bassoon)
-*   **64-71**: Pipe (Flute, Pan Flute, Ocarina, Whistle)
-*   **72-79**: Synth Lead (Square, Saw, Calliope, Chiff, Charang, Voice, Fifths, Bass)
-*   **80-87**: Synth Pad (New Age, Warm, Polysynth, Choir, Bowed, Metallic, Halo, Sweep)
-*   **88-95**: Synth Effects (Rain, Soundtrack, Crystal, Atmosphere, Brightness, Goblins, Echoes, Sci-Fi)
-*   **96-103**: Ethnic (Sitar, Banjo, Shamisen, Koto, Kalimba, Bagpipe, Fiddle, Shanai)
-*   **104-111**: Percussion (Tinkle Bell, Agogo, Steel Drums, Woodblock, Taiko, Tom, Synth Drum, Reverse Cymbal)
-*   **112-119**: Sound Effects (Fret Noise, Breath, Seashore, Birds, Telephone, Helicopter, Applause, Gunshot)
+| | | | |
+| --- | --- | --- | --- |
+| `00`-`07` | Pianos | `40`-`47` | Saxophones, Reeds |
+| `08`-`0F` | Bells, Mallets | `48`-`4F` | Flutes, Pipes |
+| `10`-`17` | Organs, Accordions | `50`-`57` | Synth Leads |
+| `18`-`1F` | Guitars | `58`-`5F` | Synth Pads |
+| `20`-`27` | Basses | `60`-`67` | Synth Effects |
+| `28`-`2F` | Solo Strings, Harp, Timpani | `68`-`6F` | Sitar, Banjo, Koto, Bagpipe... |
+| `30`-`37` | String Ensembles, Choirs | `70`-`77` | Tuned Percussion |
+| `38`-`3F` | Brass | `78`-`7F` | Sound Effects |
 
-### Instrument Sustain Characteristics
-For sustained effects (vibrato, tremolo, arpeggios), choose instruments with:
-*   **Low Release Rate**: Bottom nibble of `susrel` register (0=slowest, F=fastest).
-*   **Sustained Volume**: Low sustain level (top nibble of `susrel`, 0=loudest).
+`80`-`A8` are second versions of `00`-`28`, and `A9`-`FF` are drums and percussion.
 
-**Good Sustain Examples:**
-*   Instrument 9, 10: Bell sounds with long decay
-*   Instrument 3: Bright Piano (moderate sustain)
-*   Most Pad instruments (80-87): Designed for sustained notes
-
-**Poor Sustain Examples:**
-*   Instrument 0: Acoustic Piano (medium release = quick decay)
-*   Percussion instruments: Designed for short hits
+### Choosing Instruments for Sustained Effects
+Vibrato, tremolo and arpeggios need a sound that lasts. Look at the carrier: **HOLD** ON keeps it at the **SUSTAIN** level, of which `0` is the loudest. With HOLD OFF it goes on fading, and a low **RELEASE** makes that slower.
 
 ### Customizing Instruments
-Edit [instruments.c](src/instruments.c) to customize patches. Each **OPL_Patch** contains:
+Use the [Instrument Editor](#-instrument-editor-tab) or MIDI's knobs. A song has its own copy of all 256 instruments, so changes are for that song alone.
+
+To change what new songs start with, edit [instruments.c](src/instruments.c) and rebuild. Each **OPL_Patch** contains:
 ```c
 typedef struct {
     uint8_t m_ave, m_ksl, m_atdec, m_susrel, m_wave;  // Modulator
@@ -699,28 +685,28 @@ typedef struct {
 } OPL_Patch;
 ```
 
-Rebuild after changes. Songs keep a copy of all 256 patches from when they were first saved, with whatever the MIDI knobs changed.
-
 ---
 
 ## 🖥 User Interface Guide
 
 ### The Dashboard (Top)
 The top 27 rows provide a real-time view of the synthesizer and sequencer state:
-*   **Status Bar:** Displays current Mode, Octave, Instrument name, Volume, and Sequencer status.
-*   **Sequence Row:** A horizontal view of your song structure (e.g., `00 00 01 02`). The active slot is highlighted in **Yellow**.
-*   **Operator Panels:** Shows the 11 raw OPL2 registers for the currently selected instrument (Modulator and Carrier).
-*   **Channel Meters:** Visual bars that react to note volume and decay over time.
-*   **Top Line:** The file, the CPU speed, and messages such as `SAVED` or `NOT FOUND`.
+*   **Top Line:** The file, messages such as `SAVED` or `NOT FOUND`, whether you're recording and how, and the CPU speed.
+*   **Sequence:** The song's 64 slots. The one you're on is highlighted; the one that's playing, if that's another, is green.
+*   **Song:** Whether it plays, the mode, the pattern on the screen, the tempo and the song's length.
+*   **Instrument:** The brush: its name, volume and octave, and every setting of its two operators. **Tab** edits them.
+*   **Levels:** Each channel's volume, falling as time goes by.
+*   **Keys:** The most useful ones. `^` is Ctrl and `S+` is Shift.
 
 ### The Grid (Bottom)
 The pattern grid starts at **Row 28**.
-*   **Dark Grey Bars:** Highlights every 4th row (0, 4, 8, etc.) to indicate the musical beat.
+*   **Grey Bars:** Highlights every 4th row (0, 4, 8, etc.) to indicate the musical beat.
 *   **Syntax Highlighting:**
     *   **White:** Musical Notes.
-    *   **Muted Purple:** Instrument IDs.
-    *   **Sage Green:** Volume Levels.
-    *   **Cyan:** Dividers and Row Numbers.
+    *   **Purple:** Instrument IDs.
+    *   **Green:** Volume Levels.
+    *   **Yellow, Orange and Cyan:** Effects, in Effect Mode: the command, its style and its parameters.
+    *   **Teal:** The selection.
 
 ## 🔨 Building
 
