@@ -59,14 +59,35 @@ static const char note_names[12][3] = {
 };
 static const char hex_chars[] = "0123456789ABCDEF";
 
+// Of code page 437, and the other ones have them too
+#define CH_DASH   '\xC4'
+#define CH_BAR    '\xB3'
+#define CH_BLOCK  '\xFE'
+#define CH_EMPTY  '\xFA'
+#define CH_PLAY   '\x10'
+
 static void draw_string(uint8_t x, uint8_t y, const char* s, uint8_t fg, uint8_t bg) {
     at(text_addr(x, y), 1);
     while (*s) put(*s++, fg, bg);
 }
 
-static void set_text_color(uint8_t x, uint8_t y, uint8_t len, uint8_t fg) {
-    at(text_addr(x, y) + 1, 3);
-    while (len--) RIA.rw0 = fg;
+static void draw_edge(uint8_t x, uint8_t y, uint8_t width, bool top, uint8_t fg, uint8_t bg) {
+    at(text_addr(x, y), 1);
+    put(top ? '\xDA' : '\xC0', fg, bg);
+    for (uint8_t i = 2; i < width; i++) put(CH_DASH, fg, bg);
+    put(top ? '\xBF' : '\xD9', fg, bg);
+}
+
+static void draw_box(uint8_t x, uint8_t y, uint8_t width, uint8_t height, const char* title) {
+    draw_edge(x, y, width, true, HUD_COL_LINE, HUD_COL_BG);
+    draw_edge(x, y + height - 1, width, false, HUD_COL_LINE, HUD_COL_BG);
+    for (uint8_t i = 1; i < height - 1; i++) {
+        at(text_addr(x, y + i), 1);
+        put(CH_BAR, HUD_COL_LINE, HUD_COL_BG);
+        at(text_addr(x + width - 1, y + i), 1);
+        put(CH_BAR, HUD_COL_LINE, HUD_COL_BG);
+    }
+    draw_string(x + 2, y, title, HUD_COL_HEAD, HUD_COL_BG);
 }
 
 static void put_hex(uint8_t val, uint8_t fg, uint8_t bg) {
@@ -96,7 +117,7 @@ static void draw_row(uint8_t row) {
     seq_poll();
     xram0_read(cells, get_pattern_xram_addr(cur_pattern, row, 0), sizeof(cells));
 
-    uint8_t bar = row % 4 == 0 ? HUD_COL_BAR : HUD_COL_BG;
+    uint8_t bar = row % 4 == 0 ? HUD_COL_STRIPE : HUD_COL_BG;
     if (row == cur_row) bar = edit_mode ? HUD_COL_EDIT_BAR : HUD_COL_PLAY_BAR;
     bool head = row == playhead();
     Block sel = block_selected();
@@ -104,16 +125,17 @@ static void draw_row(uint8_t row) {
 
     RIA.addr0 = text_addr(0, row + GRID_SCREEN_OFFSET);
     RIA.step0 = 1;
-    put_hex(row, HUD_COL_CYAN, bar);
-    put(head ? '>' : ' ', HUD_COL_YELLOW, bar);
-    put('|', HUD_COL_WHITE, bar);
+    put_hex(row, row == cur_row ? HUD_COL_WHITE : row % 4 == 0 ? HUD_COL_LABEL : HUD_COL_ROW, bar);
+    put(head ? CH_PLAY : ' ', HUD_COL_YELLOW, bar);
+    put(CH_BAR, HUD_COL_LINE, bar);
 
     for (uint8_t ch = 0; ch < 9; ch++) {
         const PatternCell* cell = &cells[ch];
         uint8_t bg = in_sel && ch >= sel.ch0 && ch <= sel.ch1 ? HUD_COL_SELECTION : bar;
         if (row == cur_row && ch == cur_channel) bg = edit_mode ? HUD_COL_EDIT_CELL : HUD_COL_PLAY_CELL;
 
-        char a = '.', b = '.', c = '.';
+        char a = CH_EMPTY, b = CH_EMPTY, c = CH_EMPTY;
+        uint8_t fg = cell->note ? HUD_COL_WHITE : HUD_COL_DIM;
         if (cell->note == 255) {
             a = b = c = '=';
         } else if (cell->note) {
@@ -123,9 +145,9 @@ static void draw_row(uint8_t row) {
             b = note_names[n][1];
             c = octave;
         }
-        put(a, HUD_COL_WHITE, bg);
-        put(b, HUD_COL_WHITE, bg);
-        put(c, HUD_COL_WHITE, bg);
+        put(a, fg, bg);
+        put(b, fg, bg);
+        put(c, fg, bg);
 
         if (effect_typing && row == cur_row && ch == cur_channel) {
             // The digit that's next stands out
@@ -135,33 +157,30 @@ static void draw_row(uint8_t row) {
                 if (i == effect_digit) put(d, HUD_COL_BG, HUD_COL_WHITE);
                 else put(d, HUD_COL_YELLOW, bg);
             }
-        } else if (!cell->note && !cell->effect) {
-            put('.', HUD_COL_DPURPLE, bg);
-            put('.', HUD_COL_DPURPLE, bg);
-            put('.', HUD_COL_SAGEGREEN, bg);
-            put('.', HUD_COL_SAGEGREEN, bg);
+        } else if (!cell->effect && (!cell->note || effect_view_mode)) {
+            for (uint8_t i = 0; i < 4; i++) put(CH_EMPTY, HUD_COL_DIM, bg);
         } else if (effect_view_mode) {
             uint8_t hi = cell->effect >> 8;
             put(hex_chars[hi >> 4], HUD_COL_YELLOW, bg);
             put(hex_chars[hi & 0x0F], HUD_COL_ORANGE, bg);
             put_hex((uint8_t)cell->effect, HUD_COL_CYAN, bg);
         } else {
-            put_hex(cell->inst, HUD_COL_DPURPLE, bg);
-            put_hex(cell->vol, HUD_COL_SAGEGREEN, bg);
+            put_hex(cell->inst, HUD_COL_INST, bg);
+            put_hex(cell->vol, HUD_COL_VOL, bg);
         }
-        put('|', HUD_COL_WHITE, bar);
+        put(CH_BAR, HUD_COL_LINE, bar);
     }
-
-    put(' ', HUD_COL_WHITE, bar);
-    put(head ? '<' : ' ', HUD_COL_YELLOW, bar);
-    put(' ', HUD_COL_WHITE, bar);
-    put(' ', HUD_COL_WHITE, bar);
+    for (uint8_t i = 0; i < 4; i++) put(' ', HUD_COL_WHITE, bar);
 }
 
 static void draw_headers(void) {
-    draw_string(0, 27, "RN |  CH 0 |  CH 1 |  CH 2 |  CH 3 |  CH 4 |  CH 5 |  CH 6 |  CH 7 |  CH 8 |",
-                HUD_COL_CYAN, HUD_COL_BG);
-    set_text_color(6 + cur_channel * 8, 27, 4, HUD_COL_YELLOW);
+    at(text_addr(0, 27), 1);
+    for (uint8_t i = 0; i < 80; i++) put(' ', HUD_COL_LABEL, HUD_COL_STRIP);
+    for (uint8_t ch = 0; ch < 9; ch++) {
+        char name[] = "CH 0";
+        name[3] += ch;
+        draw_string(5 + ch * 8, 27, name, ch == cur_channel ? HUD_COL_HEAD : HUD_COL_LABEL, HUD_COL_STRIP);
+    }
 }
 
 static void draw_cpu_speed(void) {
@@ -169,167 +188,113 @@ static void draw_cpu_speed(void) {
     char s[] = "0.0 MHz";
     s[0] += tenths / 10;
     s[2] += tenths % 10;
-    draw_string(55, 1, s, HUD_COL_WHITE, HUD_COL_BG);
+    draw_string(72, 0, s, HUD_COL_LABEL, HUD_COL_STRIP);
 }
 
-#define PATCH_Y 12
+#define PATCH_Y  10
+#define METER_X  60
+#define METER_Y  8
+#define METER_WIDTH 18
 
 static uint8_t patch_column(uint8_t x) {
-    static const uint8_t columns[4] = {2, 14, 28, 40};
+    static const uint8_t columns[4] = {2, 15, 29, 42};
     return columns[x];
 }
 
+// Keys end where what they do begins
+static void draw_keys(void) {
+    static const char* const heads[4] = {"PLAY", "NOTES", "GRID", "SONG"};
+    static const char* const keys[4][6][2] = {
+        {{"Enter", "Play/pause"}, {"F8", "Song mode"}, {"F6", "Follow"}, {"F7", "Tempo"}, {"Esc", "Silence"}, {"Tab", "Instrument"}},
+        {{"Space", "Record"}, {"F1 F2", "Octave"}, {"F3 F4", "Instrument"}, {"F5", "Pick inst."}, {"[ ]", "Volume"}, {"- =", "Transpose"}},
+        {{"S+Arrow", "Select"}, {"^C ^V", "Copy/paste"}, {"^Z ^Y", "Undo/redo"}, {"^I ^D", "Rows"}, {"/", "Effects"}, {"\\", "Type effect"}},
+        {{"F9 F10", "Pattern"}, {"F11 F12", "Sequence"}, {"^O ^S", "Load/save"}, {"^E", "Export"}, {"^P", "MIDI poly"}, {"^Q", "Quit"}},
+    };
+    draw_box(0, 18, 80, 9, " KEYS ");
+    for (uint8_t i = 0; i < 4; i++) {
+        uint8_t x = 10 + i * 20;
+        draw_string(x, 19, heads[i], HUD_COL_HEAD, HUD_COL_BG);
+        for (uint8_t j = 0; j < 6; j++) {
+            const char* key = keys[i][j][0];
+            draw_string(x - 1 - strlen(key), 20 + j, key, HUD_COL_WHITE, HUD_COL_BG);
+            draw_string(x, 20 + j, keys[i][j][1], HUD_COL_LABEL, HUD_COL_BG);
+        }
+    }
+}
+
+// All that stays as it is
 static void draw_ui_dashboard(void) {
-    const char* h_line = "+------------------------------------------------------------------------------+";
-    const char* h_short = "+-------------------------+-------------------------+";
-
-    // 1. Structural Borders
-    draw_string(0, 0, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
-    draw_string(0, 2, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
-    draw_string(0, 7, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
-    draw_string(0, 10, h_short, HUD_COL_DARKGREY, HUD_COL_BG);
-
-    draw_string(0, 1, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-    draw_string(79, 1, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-
-    for(uint8_t i=3; i<7; i++) {
-        draw_string(0, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(79, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-    }
-
-    for(uint8_t i=8; i<11; i++) {
-        draw_string(0, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(52, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(79, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-    }
-    
-    // Vertical dividers for the Op editor
-    for(uint8_t i=11; i<19; i++) {
-        draw_string(0, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(26, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(52, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(79, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-    }
-    draw_string(0, 19, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
-
-    for(uint8_t i=20; i<26; i++) {
-        draw_string(0, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-        draw_string(79, i, "|", HUD_COL_DARKGREY, HUD_COL_BG);
-    }
-    draw_string(0, 26, h_line, HUD_COL_DARKGREY, HUD_COL_BG);
-
-    // 2. Static Labels (Rows 1-4)
-    draw_string(2, 1, "RP6502 TRACKER v0.96 [ FILE: ", HUD_COL_WHITE, HUD_COL_BG);
+    at(text_addr(0, 0), 1);
+    for (uint8_t i = 0; i < 80; i++) put(' ', HUD_COL_WHITE, HUD_COL_STRIP);
+    draw_string(1, 0, "RPTracker", HUD_COL_HEAD, HUD_COL_STRIP);
+    draw_string(11, 0, "0.96", HUD_COL_LABEL, HUD_COL_STRIP);
     char name[14];
     strncpy(name, base_name(active_filename), 13);
     name[13] = '\0';
-    draw_string(31, 1, name, HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(31 + 13, 1, " ]", HUD_COL_WHITE, HUD_COL_BG);
-
-    draw_string(50, 1, "CPU: ", HUD_COL_WHITE, HUD_COL_BG);
+    draw_string(17, 0, name, HUD_COL_WHITE, HUD_COL_STRIP);
     draw_cpu_speed();
 
-    draw_string(2, 3, "MODE:[       ] SEQ:                                                REC: ", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(2, 4, "EDIT PAT:                                                          SEQ: ", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(2, 5, "MIDI POLY:                                                         LEN: ", HUD_COL_CYAN, HUD_COL_BG);
-    draw_string(2, 6, "REC:                                                               FOL: ", HUD_COL_CYAN, HUD_COL_BG);
+    draw_box(0, 1, 55, 6, " SEQUENCE ");
 
-    // Instrument Name
-    draw_string(2, 8, "INS:    (                  )  VOL:     OCT:   ", HUD_COL_CYAN, HUD_COL_BG);
-    
-    // BPM Display (below INS:)
-    draw_string(2, 9, "BPM:      TKS: 06", HUD_COL_CYAN, HUD_COL_BG);
+    draw_box(55, 1, 25, 6, " SONG ");
+    draw_string(57, 3, "PATTERN     LEN", HUD_COL_LABEL, HUD_COL_BG);
+    draw_string(57, 4, "BPM         POLY", HUD_COL_LABEL, HUD_COL_BG);
+    draw_string(57, 5, "FOLLOW      TKS  06", HUD_COL_LABEL, HUD_COL_BG);
 
-    // 3. Operators
+    draw_box(0, 7, 55, 11, "");
+    draw_string(32, 8, "VOLUME     OCTAVE", HUD_COL_LABEL, HUD_COL_BG);
+    draw_string(2, 9, "MODULATOR", HUD_COL_HEAD, HUD_COL_BG);
+    draw_string(29, 9, "CARRIER", HUD_COL_HEAD, HUD_COL_BG);
     for (uint8_t y = 0; y < PATCH_ROWS; y++)
         for (uint8_t x = 0; x < (y == PATCH_ROWS - 1 ? 2 : 4); x++)
-            draw_string(patch_column(x), PATCH_Y + y, patch_label(x, y), HUD_COL_CYAN, HUD_COL_BG);
+            draw_string(patch_column(x), PATCH_Y + y, patch_label(x, y), HUD_COL_LABEL, HUD_COL_BG);
 
-    draw_string(55, 8, "[ CHANNEL METERS ]", HUD_COL_YELLOW, HUD_COL_BG);
-
-    // 4. Cheatsheet & System Info (New Space)
-
-    // Row 20: Title
-    draw_string(1, 20, "[ COMMAND CHEATSHEET ]", HUD_COL_YELLOW, HUD_COL_BG);
-    draw_string(41, 20, "Type Effect: \\        Edit Inst  : Tab", HUD_COL_CYAN, HUD_COL_BG);
-
-    // Row 21: Navigation & Performance    
-    //                0         1         2         3         4         5         6         7         8
-    //                012345678901234567890123456789012345678901234567890123456789012345678901234567890
-    draw_string(2, 21, "Octave  : F1/F2   Pattern   : F9/10    Effect Mode: /        Kill Notes : ESC", HUD_COL_CYAN, HUD_COL_BG);
-    // Row 22: Editing & Tools
-    draw_string(2, 22, "Inst    : F3/F4   Sequence  : F11/12   Vol/Effect : [ / ]    Follow Me  : F6 ", HUD_COL_CYAN, HUD_COL_BG);
-    // Row 23: Tools & Effects
-    draw_string(2, 23, "Pick Ins: F5      Transpose : - / =    Effect Par : ; / '    Tempo      : F7", HUD_COL_CYAN, HUD_COL_BG);
-    // Row 24: Transport & Files
-    draw_string(2, 24, "Play    : Enter   Copy/Paste: Ctrl+C/V Save/Load  : Ctrl+S/O Undo/Redo  : ^Z/Y", HUD_COL_CYAN, HUD_COL_BG);
-    // Row 25: Mode & Safety
-    draw_string(2, 25, "Record  : Space   Song Mode : F8       Quit       : Ctrl+Q   Select     : ^A  ", HUD_COL_CYAN, HUD_COL_BG);
-
-    // Highlight the KEYS in White
-    for (uint8_t r = 20; r <= 25; r++) {
-        if (r > 20) {
-            // Col 1 Keys (starts at 12)
-            set_text_color(12, r, 5, HUD_COL_WHITE);
-            // Col 2 Keys (starts at 32)
-            set_text_color(32, r, 8, HUD_COL_WHITE);
-        }
-        // Col 3 Keys (starts at 53)
-        set_text_color(54, r, 8, HUD_COL_WHITE);
-        set_text_color(76, r, 3, HUD_COL_WHITE);
+    draw_box(55, 7, 25, 11, " LEVELS ");
+    for (uint8_t i = 0; i < 9; i++) {
+        at(text_addr(METER_X - 2, METER_Y + i), 1);
+        put('0' + i, HUD_COL_LABEL, HUD_COL_BG);
+        put(' ', HUD_COL_LABEL, HUD_COL_BG);
+        for (uint8_t b = 0; b < METER_WIDTH; b++) put(CH_BLOCK, HUD_COL_STRIP, HUD_COL_BG);
     }
-    
+
+    draw_keys();
+}
+
+static void draw_switch(uint8_t x, uint8_t y, bool on) {
+    draw_string(x, y, on ? "ON " : "OFF", on ? HUD_COL_GREEN : HUD_COL_DIM, HUD_COL_BG);
 }
 
 static void draw_status(void) {
-    // --- Row 3: Brush Info ---
-    // Mode: PATTERN (Green) or SONG (Yellow)
-    draw_string(8, 3, is_song_mode ? "SONG   " : "PATTERN", is_song_mode ? HUD_COL_YELLOW : HUD_COL_GREEN, HUD_COL_BG);
-    
-    // Octave & Instrument ID
-    draw_hex_byte(text_addr(46, 8), current_octave);
-    draw_hex_byte(text_addr(7, 8), current_instrument);
-    
-    // Instrument Name (Clear 18 chars, then draw)
-    draw_string(11, 8, "                  ", HUD_COL_WHITE, HUD_COL_BG);
-    draw_string(11, 8, patch_names[current_instrument], HUD_COL_WHITE, HUD_COL_BG);
-    
-    // Global Brush Volume (00-3F)
-    draw_hex_byte(text_addr(37, 8), current_volume);
-    
-    // BPM Value (row 9, col 7-9) - Display in DECIMAL
-    draw_decimal_byte(text_addr(7, 9), seq.bpm);
-    
-    // Record State: ON (Red) or OFF (Green)
-    draw_string(74, 3, edit_mode ? "ON " : "OFF", edit_mode ? HUD_COL_RED : HUD_COL_GREEN, HUD_COL_BG);
+    draw_string(48, 0, edit_mode ? "\xFE REC ON " : "\xFE REC OFF", edit_mode ? HUD_COL_RED : HUD_COL_DIM, HUD_COL_STRIP);
+    draw_string(59, 0, record_overwrite ? "OVERWRITE" : "APPEND   ", record_overwrite ? HUD_COL_MAGENTA : HUD_COL_LABEL, HUD_COL_STRIP);
 
-    // --- Row 4: Pattern & Sequence ---
-    // The pattern currently being edited (F9/F10)
-    draw_hex_byte(text_addr(12, 4), cur_pattern);
-        
-    // Total Song Length and Sequencer Status
-    draw_hex_byte(text_addr(74, 5), (uint8_t)song_length);
-    draw_string(74, 4, seq.is_playing ? "PLAY" : "STOP", seq.is_playing ? HUD_COL_GREEN : HUD_COL_RED, HUD_COL_BG);
+    draw_string(57, 2, seq.is_playing ? "\x10 PLAYING" : "\xFE STOPPED", seq.is_playing ? HUD_COL_GREEN : HUD_COL_DIM, HUD_COL_BG);
+    draw_string(69, 2, is_song_mode ? "SONG   " : "PATTERN", is_song_mode ? HUD_COL_YELLOW : HUD_COL_WHITE, HUD_COL_BG);
+    draw_hex_byte(text_addr(65, 3), cur_pattern);
+    draw_hex_byte(text_addr(74, 3), (uint8_t)song_length);
+    draw_decimal_byte(text_addr(65, 4), seq.bpm);
+    draw_switch(74, 4, midi_polyphonic);
+    draw_switch(65, 5, is_follow_mode);
 
-    // Follow Mode: ON (Green) or OFF (Red)
-    draw_string(74, 6, is_follow_mode ? "ON " : "OFF", is_follow_mode ? HUD_COL_GREEN : HUD_COL_RED, HUD_COL_BG);
-
-    // MIDI Polyphonic Mode: ON (Green) or OFF (Red) (Row 5, col 13)
-    draw_string(13, 5, midi_polyphonic ? "ON " : "OFF", midi_polyphonic ? HUD_COL_GREEN : HUD_COL_RED, HUD_COL_BG);
-
-    // Record Method: APP (Cyan) or OVR (Magenta) (Row 6, col 7)
-    draw_string(7, 6, record_overwrite ? "OVR" : "APP", record_overwrite ? HUD_COL_MAGENTA : HUD_COL_CYAN, HUD_COL_BG);
+    draw_hex_byte(text_addr(2, 8), current_instrument);
+    draw_string(5, 8, "                  ", HUD_COL_WHITE, HUD_COL_BG);
+    draw_string(5, 8, patch_names[current_instrument], HUD_COL_WHITE, HUD_COL_BG);
+    draw_hex_byte(text_addr(39, 8), current_volume);
+    at(text_addr(50, 8), 1);
+    put('0' + current_octave, HUD_COL_WHITE, HUD_COL_BG);
 }
 
 static void draw_operators(void) {
-    uint8_t title = patch_editing ? HUD_COL_GREEN : HUD_COL_YELLOW;
-    draw_string(2, 11, "[ MODULATOR / OP1 ]", title, HUD_COL_BG);
-    draw_string(28, 11, "[ CARRIER / OP2 ]", title, HUD_COL_BG);
+    draw_edge(0, 7, 55, true, patch_editing ? HUD_COL_GREEN : HUD_COL_LINE, HUD_COL_BG);
+    if (patch_editing) draw_string(2, 7, " INSTRUMENT: Arrows, - = change, Del reset, Tab ends ", HUD_COL_GREEN, HUD_COL_BG);
+    else draw_string(2, 7, " INSTRUMENT ", HUD_COL_HEAD, HUD_COL_BG);
 
     for (uint8_t y = 0; y < PATCH_ROWS; y++) {
         for (uint8_t x = 0; x < (y == PATCH_ROWS - 1 ? 2 : 4); x++) {
             bool here = patch_editing && x == patch_x && y == patch_y;
-            draw_string(patch_column(x) + 8, PATCH_Y + y, patch_value(x, y), HUD_COL_WHITE, here ? HUD_COL_PLAY_CELL : HUD_COL_BG);
+            const char* value = patch_value(x, y);
+            draw_string(patch_column(x) + 8, PATCH_Y + y, value, strcmp(value, "OFF ") ? HUD_COL_WHITE : HUD_COL_DIM,
+                        here ? HUD_COL_PLAY_CELL : HUD_COL_BG);
         }
     }
 }
@@ -340,13 +305,13 @@ static void draw_order(void) {
         uint8_t slots[16];
         seq_poll();
         xram0_read(slots, ORDER_LIST_XRAM + y * 16, sizeof(slots));
-        RIA.addr0 = text_addr(21, 3 + y);
+        RIA.addr0 = text_addr(3, 2 + y);
         RIA.step0 = 1;
         for (uint8_t x = 0; x < 16; x++) {
             uint8_t i = y * 16 + x;
             if (i >= song_length) {
-                put('.', HUD_COL_DARKGREY, HUD_COL_BG);
-                put('.', HUD_COL_DARKGREY, HUD_COL_BG);
+                put(CH_EMPTY, HUD_COL_DIM, HUD_COL_BG);
+                put(CH_EMPTY, HUD_COL_DIM, HUD_COL_BG);
             } else if (i == cur_order_idx) {
                 put_hex(slots[x], HUD_COL_YELLOW, edit_mode ? HUD_COL_EDIT_CELL : HUD_COL_PLAY_CELL);
             } else {
@@ -366,37 +331,34 @@ static void draw_order(void) {
 // A line of it: text in a field between the sides
 static void draw_dialog_line(uint8_t y, const char* text, uint8_t fg, uint8_t bg) {
     at(text_addr(DIALOG_X, y), 1);
-    put('|', HUD_COL_WHITE, HUD_COL_BLUE);
-    put(' ', HUD_COL_WHITE, HUD_COL_BLUE);
+    put(CH_BAR, HUD_COL_LABEL, HUD_COL_STRIP);
+    put(' ', HUD_COL_WHITE, HUD_COL_STRIP);
     for (uint8_t i = 0; i < DIALOG_WIDTH - 4; i++) put(*text ? *text++ : ' ', fg, bg);
-    put(' ', HUD_COL_WHITE, HUD_COL_BLUE);
-    put('|', HUD_COL_WHITE, HUD_COL_BLUE);
+    put(' ', HUD_COL_WHITE, HUD_COL_STRIP);
+    put(CH_BAR, HUD_COL_LABEL, HUD_COL_STRIP);
 }
 
 static void draw_save_dialog(void) {
-    static const char edge[] = "+----------------------------------+";
-    draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_dialog_line(DIALOG_Y + 1, "SAVE AS (8.3 FORMAT):", HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_edge(DIALOG_X, DIALOG_Y, DIALOG_WIDTH, true, HUD_COL_LABEL, HUD_COL_STRIP);
+    draw_dialog_line(DIALOG_Y + 1, "SAVE AS (8.3 FORMAT):", HUD_COL_WHITE, HUD_COL_STRIP);
     draw_dialog_line(DIALOG_Y + 2, dialog_buffer, HUD_COL_YELLOW, HUD_COL_BG);
-    draw_dialog_line(DIALOG_Y + 3, "[ENTER] CONFIRM    [ESC] CANCEL", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(DIALOG_X, DIALOG_Y + 4, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 3, "[ENTER] CONFIRM    [ESC] CANCEL", HUD_COL_WHITE, HUD_COL_STRIP);
+    draw_edge(DIALOG_X, DIALOG_Y + 4, DIALOG_WIDTH, false, HUD_COL_LABEL, HUD_COL_STRIP);
 }
 
 static void draw_unsaved_dialog(void) {
-    static const char edge[] = "+----------------------------------+";
-    draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_dialog_line(DIALOG_Y + 1, "THE SONG HAS UNSAVED CHANGES", HUD_COL_YELLOW, HUD_COL_BLUE);
-    draw_dialog_line(DIALOG_Y + 2, "", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_dialog_line(DIALOG_Y + 3, "[S] SAVE [D] DISCARD [ESC] BACK", HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(DIALOG_X, DIALOG_Y + 4, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_edge(DIALOG_X, DIALOG_Y, DIALOG_WIDTH, true, HUD_COL_LABEL, HUD_COL_STRIP);
+    draw_dialog_line(DIALOG_Y + 1, "THE SONG HAS UNSAVED CHANGES", HUD_COL_YELLOW, HUD_COL_STRIP);
+    draw_dialog_line(DIALOG_Y + 2, "", HUD_COL_WHITE, HUD_COL_STRIP);
+    draw_dialog_line(DIALOG_Y + 3, "[S] SAVE [D] DISCARD [ESC] BACK", HUD_COL_WHITE, HUD_COL_STRIP);
+    draw_edge(DIALOG_X, DIALOG_Y + 4, DIALOG_WIDTH, false, HUD_COL_LABEL, HUD_COL_STRIP);
 }
 
 static void draw_load_dialog(void) {
-    static const char edge[] = "+----------------------------------+";
-    draw_string(DIALOG_X, DIALOG_Y, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_edge(DIALOG_X, DIALOG_Y, DIALOG_WIDTH, true, HUD_COL_LABEL, HUD_COL_STRIP);
     // The end of a long path says more than its beginning
     size_t length = strlen(files_path);
-    draw_dialog_line(DIALOG_Y + 1, files_path + (length > DIALOG_WIDTH - 4 ? length - (DIALOG_WIDTH - 4) : 0), HUD_COL_WHITE, HUD_COL_BLUE);
+    draw_dialog_line(DIALOG_Y + 1, files_path + (length > DIALOG_WIDTH - 4 ? length - (DIALOG_WIDTH - 4) : 0), HUD_COL_WHITE, HUD_COL_STRIP);
     for (uint8_t i = 0; i < FILES_SHOWN; i++) {
         uint8_t n = files_top + i;
         char line[DIALOG_WIDTH - 3];
@@ -407,7 +369,7 @@ static void draw_load_dialog(void) {
             line[sizeof(line) - 2] = '\0';
             if (files_is_folder(n)) {
                 strcat(line, "/");
-                fg = HUD_COL_CYAN;
+                fg = HUD_COL_LABEL;
             }
         } else if (i == 0) {
             strcpy(line, "NO SONGS HERE");
@@ -416,8 +378,8 @@ static void draw_load_dialog(void) {
         draw_dialog_line(DIALOG_Y + 2 + i, line, here ? HUD_COL_YELLOW : fg, here ? HUD_COL_PLAY_CELL : HUD_COL_BG);
     }
     draw_dialog_line(DIALOG_Y + 2 + FILES_SHOWN, files_typed[0] ? files_typed : "[ENTER] LOAD  [ESC] CANCEL",
-                     files_typed[0] ? HUD_COL_YELLOW : HUD_COL_WHITE, HUD_COL_BLUE);
-    draw_string(DIALOG_X, DIALOG_Y + 3 + FILES_SHOWN, edge, HUD_COL_WHITE, HUD_COL_BLUE);
+                     files_typed[0] ? HUD_COL_YELLOW : HUD_COL_WHITE, HUD_COL_STRIP);
+    draw_edge(DIALOG_X, DIALOG_Y + 3 + FILES_SHOWN, DIALOG_WIDTH, false, HUD_COL_LABEL, HUD_COL_STRIP);
 }
 
 static void draw_dialog(void) {
@@ -426,11 +388,11 @@ static void draw_dialog(void) {
     else draw_unsaved_dialog();
 }
 
-static uint8_t meter_shown[9]; // Blocks, and one
+static uint8_t meter_shown[9]; // Blocks
 
 static void draw_message(void) {
-    draw_string(64, 1, "              ", HUD_COL_WHITE, HUD_COL_BG);
-    draw_string(64, 1, message, HUD_COL_YELLOW, HUD_COL_BG);
+    draw_string(32, 0, "              ", HUD_COL_WHITE, HUD_COL_STRIP);
+    draw_string(32, 0, message, HUD_COL_YELLOW, HUD_COL_STRIP);
 }
 
 static void draw_frame(void) {
@@ -446,20 +408,14 @@ static void draw_frame(void) {
 void update_meters(void) {
     for (uint8_t i = 0; i < 9; i++) {
         if (ch_peaks[i] > 1) ch_peaks[i] -= 2;
-        uint8_t blocks = ch_peaks[i] / 6;
-        if (meter_shown[i] == blocks + 1) continue;
-        meter_shown[i] = blocks + 1;
-        at(text_addr(57, 10 + i), 1);
-        put('C', HUD_COL_CYAN, HUD_COL_BG);
-        put('H', HUD_COL_CYAN, HUD_COL_BG);
-        put('0' + i, HUD_COL_WHITE, HUD_COL_BG);
-        put(' ', HUD_COL_WHITE, HUD_COL_BG);
-        put('[', HUD_COL_CYAN, HUD_COL_BG);
-        for (uint8_t b = 0; b < 10; b++) {
-            if (b < blocks) put('#', HUD_COL_GREEN, HUD_COL_BG);
-            else put('.', HUD_COL_DARKGREY, HUD_COL_BG);
-        }
-        put(']', HUD_COL_CYAN, HUD_COL_BG);
+        uint8_t blocks = ch_peaks[i] * 2 / 7, shown = meter_shown[i];
+        if (blocks == shown) continue;
+        meter_shown[i] = blocks;
+        // Only those that differ
+        uint8_t from = blocks < shown ? blocks : shown, to = blocks < shown ? shown : blocks;
+        at(text_addr(METER_X + from, METER_Y + i), 1);
+        for (uint8_t b = from; b < to; b++)
+            put(CH_BLOCK, b >= blocks ? HUD_COL_STRIP : b < 12 ? HUD_COL_GREEN : b < 16 ? HUD_COL_YELLOW : HUD_COL_RED, HUD_COL_BG);
     }
     if (message_time && --message_time == 0) {
         message = "";

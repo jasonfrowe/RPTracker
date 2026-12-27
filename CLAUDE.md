@@ -39,7 +39,7 @@ HANDOFF.md has the current state: keep it up to date. README.md is the manual, a
 
 ## Memory
 - XRAM: patterns at 0 (32 × 1440), order list $B400, file names or the export's buffer $B500, text $C000, clipboard $F850, OPL2 $FE00 (must start a page), keyboard $FFA0.
-- About 3 KB of RAM is free, of which the stack uses under 200 bytes; the undo log has 7 KB. **No `malloc()`**: it takes 4 KB without looking, wraps round and
+- About 2.5 KB of RAM is free, of which the stack uses under 200 bytes; the undo log has 7 KB. **No `malloc()`**: it takes 4 KB without looking, wraps round and
   overwrites the program. The test `memory` watches what's left. `-Oz`, but `-O2` for what plays and draws. CMake's own `-O3` is 46 KB too big.
 
 ## Files

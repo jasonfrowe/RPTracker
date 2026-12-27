@@ -1,8 +1,10 @@
 # Handoff: 2026-12-26
 
 ## State
-- v0.96, from the branch `tune-up`. SDK 0.46. Builds with the installed llvm-mos and with 23.5.0, the newest.
-- `tests/run.py`: 65, all passing in the emulator.
+- v0.96, merged from `tune-up` into `main` (pull requests 3 and 4). SDK 0.46. Builds with the installed llvm-mos and with 23.5.0, the newest.
+- `tests/run.py`: 65, all passing in the emulator, here and in GitHub's CI.
+- **The GitHub release v0.96 is a draft**, with its notes and the ROM built from `main`. Publishing it makes the tag. Until then the latest is v0.9. If the ROM changes, replace it
+  there and its target commit.
 - README.md is the manual, CLAUDE.md how it's put together.
 
 ## This tune-up
@@ -25,7 +27,7 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 - Moving the cursor no longer loads the brush's instrument into the channel it comes to: it changed what was playing there.
 - The FPGA build, the gamepad code (nothing used it) and the console messages are gone.
 
-## Undo, selections, file list
+## Editing and files
 - **Undo and redo** (`undo.c`), **selections**, cut, copy, paste and mix (`block.c`), and a **file list** with folders for Ctrl+O (`files.c`). README.md has the keys.
 - **A warning** before quitting or loading over unsaved changes (`ask()` in `song.c`). The undo log knows whether it's back at what was saved. The octave and volume are
   in the file too, but don't count.
@@ -34,6 +36,10 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 - **Saving** goes to `NAME.$$$`, and then takes the old song's place. `rename()` doesn't replace a file, so there's a moment with only the `.$$$`, which is whole.
 - Exporting with Record on and Overwrite set used to erase the pattern on the screen.
 
+## The screen
+- The user chose layout "A" of three drafts: boxes for the sequence, song, instrument and levels, and the keys by what they're for. Quiet lines and labels (`HUD_COL_LINE` and on, in
+  `constants.h`), so that values stand out. The lines are code page 437's.
+
 ## To check by listening
 - **Old songs sound different where they relied on the bugs**: `CHOPPER` has 48 detuned notes, most of which weren't.
 - **Echo's first bounce** is at the volume that's given, as the README says. It was 8 lower.
@@ -41,7 +47,8 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 - **Pause** now silences the notes: they used to hang.
 
 ## To check on hardware
-- The instrument editor and typing effects. The user has tried what came before, up to the safer saving: "works great".
+- The instrument editor, typing effects, inserting and deleting rows, and undoing a MIDI knob. The user tried what came before, up to the safer saving ("works great"), and
+  after these said "good to go", but not what they had tried.
 - The file list on a USB stick: how long a big folder takes to read, and going up from the top folder.
 - That it's as steady as in the emulator, with a USB keyboard and a MIDI one. MIDI was only tested by reading its bytes from a file.
 - Saving to a slow USB stick while playing: a wait of over half a second is skipped, a shorter one is caught up with.
@@ -53,5 +60,6 @@ The user asked for the newest SDK, no more FPGA, and good timing: it went off at
 
 ## Notes
 - `CMakeUserPresets.json` (the user's, not in Git) still has presets for the FPGA and for the older llvm-mos in `../llvm-mos`. They won't do: use `llvm-mos/Release`.
-- CI used to import a Pac-Man NSF that isn't in the repository. It builds and runs the tests now, and hasn't run yet.
+- CI used to import a Pac-Man NSF that isn't in the repository. It builds and runs the tests now, on pull requests and `main`. The Linux emulator needs
+  libraries that GitHub's machine lacks, so `ci.yml` installs them.
 - `music/` still has RPT2s. Loading and saving one makes it an RPT4.
